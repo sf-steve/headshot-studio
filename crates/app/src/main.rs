@@ -10,8 +10,9 @@ use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
 };
 use headshot_core::{
-    Backdrop, Look, MaskCache, Note, Nudge, OutputNames, PHOTO_EXTENSIONS, Preset, PresetLibrary,
-    Quality, Reduced, Source, default_model_path, is_photo, photos_in, render, scaled_size,
+    Backdrop, Device, Look, MaskCache, Note, Nudge, OutputNames, PHOTO_EXTENSIONS, Preset,
+    PresetLibrary, Quality, Reduced, Source, default_model_path, is_photo, photos_in, render,
+    scaled_size,
 };
 use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
 
@@ -49,7 +50,7 @@ fn main() -> eframe::Result {
 
 enum ModelState {
     Loading,
-    Ready,
+    Ready(Device),
     Failed(String),
 }
 
@@ -288,7 +289,7 @@ impl Studio {
     fn poll(&mut self) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
-                Reply::ModelReady => self.model = ModelState::Ready,
+                Reply::ModelReady(device) => self.model = ModelState::Ready(device),
                 Reply::ModelFailed(error) => self.model = ModelState::Failed(error),
                 Reply::Prepared { path, result } => {
                     // The photo may have been removed while it was being prepared.
@@ -518,7 +519,12 @@ impl Studio {
                     ui.label("Loading the model…");
                 });
             }
-            ModelState::Ready => {}
+            ModelState::Ready(device) => {
+                ui.small(format!(
+                    "Model ready, running on the {}.",
+                    device.describe()
+                ));
+            }
             ModelState::Failed(error) => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,

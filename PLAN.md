@@ -182,6 +182,30 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Not yet run, because the repository has no GitHub remote.
     - The model isn't included: put it in a `models` folder next to the programs.
 
+## After the milestones
+
+### GPU inference (2026-12-04)
+
+ONNX Runtime's **WebGPU** support, which runs on Metal on macOS, roughly halves the time per photo. CoreML had failed (see milestone 5).
+
+| Per photo, real photos, M3 Pro | CPU | GPU (WebGPU) |
+|---|---|---|
+| Portrait (the default) | about 11.5s | about 6s |
+| Lite | about 6.5s | about 3.5s |
+
+- Six photos with portrait took 44s instead of 75s. The app's batch session took 32s instead of 56s.
+- The masks match the CPU's within 1/255, with a handful of pixels in a million on the other side of the cut-off.
+- **Two things were needed:**
+  - BiRefNet's decoder has 50 `Split` layers that cut a tensor into 16 or 32 pieces, more than the 10 buffers a WebGPU shader may use. Those layers are pinned to the CPU (`/decoder/Split`, `/decoder/Split_1` to `_49`, the same in both models), which costs about 0.6s a photo.
+  - WebGPU's storage-buffer cache is turned off. With it on, each photo took longer than the last (8s, 13s, 14s, 20s).
+- **Safety:** if the GPU can't load or run the model, the `Segmenter` moves to the CPU and stays there. `HEADSHOT_DEVICE=cpu` forces the CPU. The app shows which device is in use; the CLI prints it when the model loads.
+- **Packaging:** this ONNX Runtime build needs `libwebgpu_dawn.dylib` next to the program. `ort` copies it there, `.cargo/config.toml` adds the matching search path (`@executable_path`), and the CI workflow ships it with the macOS programs.
+- **Windows:** unchanged, still CPU. The default Windows ONNX Runtime build has DirectML, which is the thing to measure there.
+- **Not tried yet:**
+  - A half-precision (fp16) model, which may be faster again on the GPU.
+  - Rewriting the large `Split` layers as `Slice`s, so nothing has to come back to the CPU mid-model.
+- **Memory is the next problem:** a single run peaks at 7.5 to 14 GB, depending on model and device. Portrait peaks at 13 to 14 GB on either device, which is a lot on an 18 GB Mac. This was the same before the GPU change, so it's ONNX Runtime's working memory for BiRefNet at 1024x1024. Worth looking at its memory arena and pattern options.
+
 ## Open questions
 
 - **HEIC input.** iPhones save HEIC by default, and `image` can't read it. The options are:

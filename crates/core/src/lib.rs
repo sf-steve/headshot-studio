@@ -26,7 +26,7 @@ pub use load::load;
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
 pub use render::{Look, Rendered, Source, render, scaled_size};
-pub use segment::{Segmenter, default_model_path};
+pub use segment::{Device, Segmenter, default_model_path};
 
 /// A decoded photo, upright, in RGB.
 pub type Photo = image::RgbImage;

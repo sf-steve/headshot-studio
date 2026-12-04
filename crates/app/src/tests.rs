@@ -138,7 +138,7 @@ fn drive_a_batch_session_end_to_end() {
             )
         });
     wait_until(&mut harness, "the model", Duration::from_secs(60), |s| {
-        matches!(s.model, ModelState::Ready)
+        matches!(s.model, ModelState::Ready(_))
     });
 
     // Add the folder: the same call "Add folder…" and drag-and-drop make.

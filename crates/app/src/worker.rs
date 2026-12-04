@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use headshot_core::{
-    Backdrop, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter, Source,
-    Subject, analyse, load, render,
+    Backdrop, Device, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter,
+    Source, Subject, analyse, load, render,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -34,7 +34,8 @@ pub struct ExportJob {
 }
 
 pub enum Reply {
-    ModelReady,
+    /// The model is loaded, or has moved to another device (from the GPU to the CPU).
+    ModelReady(Device),
     ModelFailed(String),
     Prepared {
         path: PathBuf,
@@ -79,7 +80,7 @@ pub fn spawn(
             cache: mask_cache,
             segmenter: match Segmenter::new(&model_path) {
                 Ok(segmenter) => {
-                    send(Reply::ModelReady);
+                    send(Reply::ModelReady(segmenter.device()));
                     Some(segmenter)
                 }
                 Err(error) => {
@@ -89,11 +90,17 @@ pub fn spawn(
             },
         };
 
+        let mut device = masks.segmenter.as_ref().map(Segmenter::device);
         for request in request_rx {
             match request {
                 Request::Prepare(path) => {
                     let result = prepare(&path, &mut masks).map(Box::new);
                     send(Reply::Prepared { path, result });
+                    let now = masks.segmenter.as_ref().map(Segmenter::device);
+                    if let Some(moved) = now.filter(|_| now != device) {
+                        send(Reply::ModelReady(moved));
+                        device = now;
+                    }
                 }
                 Request::Export(batch) => {
                     let total = batch.jobs.len();

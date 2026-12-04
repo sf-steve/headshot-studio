@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use image::imageops::{self, FilterType};
-use ndarray::{Array4, ArrayView2};
+use ndarray::{Array2, Array4, ArrayView2};
+use ort::environment::Environment;
+use ort::ep::ExecutionProviderDispatch;
 use ort::session::Session;
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::value::TensorRef;
@@ -48,11 +50,46 @@ fn first_existing(candidates: impl IntoIterator<Item = PathBuf>, fallback: PathB
         .unwrap_or(fallback)
 }
 
+/// Where the model runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// The graphics card, through ONNX Runtime's WebGPU support (Metal on macOS). About
+    /// twice as fast as the CPU on an M3 Pro.
+    Gpu,
+    Cpu,
+}
+
+impl Device {
+    /// The GPU on macOS, unless `HEADSHOT_DEVICE=cpu` asks for the CPU. Elsewhere the CPU,
+    /// as the GPU set-up has only been measured on a Mac.
+    fn preferred() -> Self {
+        let cpu_asked =
+            std::env::var("HEADSHOT_DEVICE").is_ok_and(|v| v.eq_ignore_ascii_case("cpu"));
+        if cfg!(target_os = "macos") && !cpu_asked {
+            Device::Gpu
+        } else {
+            Device::Cpu
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Device::Gpu => "GPU",
+            Device::Cpu => "CPU",
+        }
+    }
+}
+
 /// Runs the background-removal model. Loading it is slow, so make one and reuse it.
+///
+/// It starts on the GPU where it can. If the GPU can't load or run the model, it moves to
+/// the CPU and stays there, so the GPU can only ever make things faster, never break them.
 pub struct Segmenter {
     /// ONNX Runtime's environment must outlive the session.
-    _environment: ort::environment::Environment,
+    environment: Environment,
+    model_path: PathBuf,
     session: Session,
+    device: Device,
 }
 
 impl Segmenter {
@@ -61,28 +98,48 @@ impl Segmenter {
             return Err(Error::ModelMissing(model_path.to_owned()));
         }
         let environment = ort::init().with_name("headshot-studio").build()?;
-        let session = Session::builder(&environment)?
-            // ort's default policy turns on CoreML on macOS. For BiRefNet that took ~10
-            // minutes to load and ~35s per photo, so stay on CPU until GPU is measured.
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(ort::Error::from)?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(ort::Error::from)?
-            .commit_from_file(model_path)?;
+        let (session, device) = match Device::preferred() {
+            Device::Gpu => match open(&environment, model_path, Device::Gpu) {
+                Ok(session) => (session, Device::Gpu),
+                Err(_) => (open(&environment, model_path, Device::Cpu)?, Device::Cpu),
+            },
+            Device::Cpu => (open(&environment, model_path, Device::Cpu)?, Device::Cpu),
+        };
         Ok(Self {
-            _environment: environment,
+            environment,
+            model_path: model_path.to_owned(),
             session,
+            device,
         })
+    }
+
+    /// Where the model is running now.
+    pub fn device(&self) -> Device {
+        self.device
     }
 
     /// Returns a mask the same size as `photo`.
     pub fn segment(&mut self, photo: &Photo) -> Result<Mask> {
         let input = to_input_tensor(photo);
+        let logits = match self.run(&input) {
+            Ok(logits) => logits,
+            Err(_) if self.device == Device::Gpu => {
+                // The GPU couldn't run this model: carry on on the CPU from now on.
+                self.session = open(&self.environment, &self.model_path, Device::Cpu)?;
+                self.device = Device::Cpu;
+                self.run(&input)?
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(to_mask(logits.view(), photo.width(), photo.height()))
+    }
 
+    /// Runs the model once, returning its square of logits.
+    fn run(&mut self, input: &Array4<f32>) -> Result<Array2<f32>> {
         let input_name = self.session.inputs()[0].name().to_owned();
         let outputs = self
             .session
-            .run(ort::inputs![input_name => TensorRef::from_array_view(&input)?])?;
+            .run(ort::inputs![input_name => TensorRef::from_array_view(input)?])?;
         let logits = outputs[0].try_extract_array::<f32>()?;
 
         // Expected shape: [1, 1, MODEL_SIZE, MODEL_SIZE].
@@ -90,9 +147,53 @@ impl Segmenter {
         let square = logits
             .into_shape_with_order((MODEL_SIZE as usize, MODEL_SIZE as usize))
             .map_err(|_| Error::UnexpectedOutput(format!("{shape:?}")))?;
-
-        Ok(to_mask(square, photo.width(), photo.height()))
+        Ok(square.to_owned())
     }
+}
+
+/// Loads the model for `device`.
+fn open(environment: &Environment, model_path: &Path, device: Device) -> Result<Session> {
+    let builder = Session::builder(environment)?
+        // ort's default policy turns on CoreML on macOS. For BiRefNet that took ~10
+        // minutes to load and ~35s per photo (see PLAN.md), so choose devices ourselves.
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(ort::Error::from)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(ort::Error::from)?;
+    let mut builder = match device {
+        Device::Gpu => builder
+            .with_execution_providers(gpu_providers())
+            .map_err(ort::Error::from)?,
+        Device::Cpu => builder,
+    };
+    Ok(builder.commit_from_file(model_path)?)
+}
+
+/// WebGPU, set up for BiRefNet (both the portrait and the lite model).
+#[cfg(target_os = "macos")]
+fn gpu_providers() -> Vec<ExecutionProviderDispatch> {
+    use ort::ep::webgpu::{BufferCacheMode, WebGPU};
+
+    // BiRefNet's decoder has 50 Split layers that cut a tensor into 16 or 32 pieces,
+    // more than the 10 buffers a WebGPU shader may use. Those run on the CPU, which
+    // costs about 0.6s a photo.
+    let splits: Vec<String> = std::iter::once("/decoder/Split".to_string())
+        .chain((1..50).map(|n| format!("/decoder/Split_{n}")))
+        .collect();
+    vec![
+        WebGPU::default()
+            .with_force_cpu_node_names(splits.join("\n"))
+            // With buffers cached, each photo took longer than the last (8s, then 13s,
+            // 14s, 20s); without, every photo takes about 5.5s.
+            .with_storage_buffer_cache_mode(BufferCacheMode::Disabled)
+            .build()
+            .error_on_failure(),
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_providers() -> Vec<ExecutionProviderDispatch> {
+    Vec::new()
 }
 
 /// Squashes the photo to the model's square input and normalises it, laid out as

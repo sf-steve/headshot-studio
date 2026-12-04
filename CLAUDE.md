@@ -65,5 +65,7 @@ BiRefNet via ONNX Runtime (`ort` 2.0 release candidate; its API moves between RC
 - Input `[1, 3, 1024, 1024]`: bilinear resize to 1024x1024 (aspect ratio is squashed), scale to 0..1, then ImageNet mean/std.
 - Output `[1, 1, 1024, 1024]` logits: apply a sigmoid, then resize back to the photo's own size.
 - `Segmenter` sets `AutoDevicePolicy::PreferCPU` on purpose. `ort`'s default turns on CoreML on macOS, which made loading take about 10 minutes and each photo about 35s. Milestone 5 measured CoreML's other options too (PLAN.md); none beat the CPU. Don't change it without measuring.
+- On macOS it registers WebGPU itself (about twice as fast as the CPU), with BiRefNet's 50 large `Split` layers pinned to the CPU and the storage-buffer cache off. Both are needed; see PLAN.md, "GPU inference". If the GPU fails it falls back to the CPU. `HEADSHOT_DEVICE=cpu` forces the CPU, for comparisons.
+- The WebGPU build of ONNX Runtime needs `libwebgpu_dawn.dylib` beside each program. `ort` copies it, and `.cargo/config.toml` sets the search path. A "Library not loaded: @rpath/libwebgpu_dawn.dylib" error means that path is missing, for example when a program is copied without the library.
 - The mask cache key includes the model, so masks from different models never mix.
 - Run anything that does inference with `--release`, or at least give long runs a timeout. A first run that's slow is a bug to investigate, not something to wait out.

@@ -16,3 +16,9 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+# On macOS the model runs on the GPU through ONNX Runtime's WebGPU support (see
+# segment.rs). That build of ONNX Runtime needs libwebgpu_dawn.dylib next to each program:
+# `ort` copies it there, and .cargo/config.toml tells the programs to look there.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { workspace = true, features = ["webgpu"] }
