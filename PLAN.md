@@ -25,7 +25,7 @@ Built with Claude Code. Correctness comes from the compiler, strict lints, tests
 A Cargo workspace with three crates. Keep it to these three unless there's a clear reason to split further.
 
 - `crates/core` (`headshot-core`, library): loading images, `segment`, framing, `compose`, presets and export. No UI dependencies, so all of it is testable without a window.
-- `crates/cli` (`headshot`, binary): a thin command line over `core`, for example `headshot cutout photo.jpg -o cutout.png` and `headshot compose photo.jpg --preset blue -o out.png`. It also handles batches from the command line.
+- `crates/cli` (`headshot`, binary): a thin command line over `core`, for example `headshot cutout photo.jpg -o cutout.png`, `headshot compose photo.jpg --preset navy -o out.png` and `headshot batch <folder> --preset navy --out-dir <out>`.
 - `crates/app` (`headshot-studio`, binary): the eframe app. It calls into `core` and holds no image logic of its own.
 
 The model file lives in `models/` at the workspace root, fetched by a script and gitignored.
@@ -47,7 +47,7 @@ Fix the code a lint reports rather than silencing it. Tests should assert relati
 The `core` crate owns everything that touches pixels, so the preview, the export and the CLI all come from the same code.
 
 - `load(path) -> photo`: decodes the file and applies the EXIF orientation tag. Phone photos are often stored sideways with a rotation flag, and `image` doesn't apply it automatically.
-- `segment(photo) -> mask`: runs the model once per photo. Pre-processing resizes to the model's input size; post-processing resizes the mask back to the photo's original size and aspect ratio. The result is cached in memory, keyed by file path plus modified time, so a replaced file isn't served a stale mask.
+- `segment(photo) -> mask`: runs the model once per photo. Pre-processing resizes to the model's input size; post-processing resizes the mask back to the photo's original size and aspect ratio. Masks are cached on disk (`~/Library/Caches/Headshot-Studio/masks`, shared by the app and the CLI), keyed by a hash of the file's path, size and modified time, so a photo is segmented once and a replaced file isn't served a stale mask.
 - `compose(photo, mask, preset, framing, size) -> RGBA image`: a pure function, unit-testable without the model.
 - **Preview:** the app keeps a downscaled copy of each photo and its mask (for example 800px on the long edge), made once on load. It runs `compose` on those at preview size on every control change and uploads the result as an egui texture. There's no PNG round trip, so it should be fast enough to update live while dragging.
 - **Export:** the same `compose` call on the full-resolution photo and mask at the preset's output size, written as PNG. A "transparent background" option skips the background layer. A circular crop already needs alpha, so this costs almost nothing.
@@ -135,10 +135,21 @@ Each milestone ends in something runnable. Work through them in order and adjust
 
     The harness also enforces accessible names: the preset picker needed a label.
   - Opening a photo takes about 7 to 8s for an 18 MP JPEG, mostly the model. Reopening it skips the model.
-- [ ] **4. Batch.**
+- [x] **4. Batch.**
   - Pick a folder or drop many files, and show a list with a thumbnail per photo. Flag photos where framing couldn't find the top of the head.
   - Apply one preset to all of them, with per-photo nudges, and export everything to an output folder.
   - Add `headshot batch <folder> --preset <name> -o <out>` to the CLI.
+
+  **Results (2026-12-04):**
+  - The app holds a list of photos. "Add photos…", "Add folder…" and drag and drop all add to it. Folders are expanded (photos directly inside, sorted, hidden files skipped) and a photo already in the list isn't added twice.
+  - The right-hand panel shows a thumbnail per photo in the current preset, with a status: finding the person, ready, adjusted, check this one (any framing note, not just a cut-off head), no person found, or failed with the reason. Up and down arrows move through the list.
+  - The preset applies to the whole batch; nudges are per photo. "Export all" picks a folder and writes every photo with a progress bar, then reports what was saved and what failed. A photo that fails doesn't stop the rest.
+  - Only small copies (1280px for the preview, 320px for thumbnails) stay in memory. Export reloads each full-size photo, and its mask comes from the disk cache, so a batch doesn't run the model twice or fill memory.
+  - Output files are named `<photo>-<preset>.png`, with `-2`, `-3` added when two photos would share a name (`ana.jpg` and `ana.png`).
+  - CLI: `headshot batch <folder> --preset <name> --out-dir <out>`, plus `compose` with several photos. Both print each photo's notes, then a summary (written, to check, failed), and exit with an error if any photo failed. The masks are cached by default, so a second run of nine photos takes about 2s.
+  - `--scale-by` was removed: head height with the width fallback is the only scaling now.
+  - The end-to-end UI test now drives a batch: `HEADSHOT_TEST_FOLDER=<folder of 3+ photos> HEADSHOT_TEST_OUT=<dir> cargo test --release -p headshot-studio -- --ignored --nocapture`. It selects a photo, drags it, checks the other photos kept their positions, switches preset, exports all and counts the files.
+  - egui's default fonts have no emoji or symbols such as ⚠: they draw as blank boxes, and the test harness fails on them. UI text sticks to plain characters.
 - [ ] **5. Stretch.**
   - GPU execution providers in `ort`: CoreML on macOS, DirectML on Windows. Measure against plain CPU before assuming a win. In milestone 1, CoreML with default settings was much slower than CPU (see above). It may do better with explicit options, such as GPU only rather than the Neural Engine, or a cached compiled model.
   - Compare the portrait-tuned BiRefNet (`scripts/fetch-model.sh portrait`, about 973 MB) against lite for quality and speed.

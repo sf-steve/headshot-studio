@@ -2,6 +2,7 @@
 //! so the app, the CLI and the tests all share one implementation.
 
 mod backdrop;
+mod batch;
 mod color;
 mod compose;
 mod cutout;
@@ -10,9 +11,11 @@ mod framing;
 mod load;
 mod preset;
 mod reduced;
+mod render;
 mod segment;
 
 pub use backdrop::Backdrop;
+pub use batch::{MaskCache, OutputNames, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
 pub use color::Color;
 pub use compose::compose;
 pub use cutout::cutout;
@@ -21,6 +24,7 @@ pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, fr
 pub use load::load;
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
+pub use render::{Look, Rendered, Source, render, scaled_size};
 pub use segment::{Segmenter, default_model_path};
 
 /// A decoded photo, upright, in RGB.

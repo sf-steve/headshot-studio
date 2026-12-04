@@ -1,29 +1,33 @@
-//! Headshot Studio's window: open a photo, pick a preset, adjust, export.
+//! Headshot Studio's window: add photos, pick a preset, adjust each one, export them all.
 //! All image work happens in `headshot-core`; this file is wiring and controls.
 
 mod worker;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender};
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
 };
 use headshot_core::{
-    Backdrop, Note, Nudge, PresetLibrary, ScaleBy, compose, default_model_path, frame,
+    Backdrop, Look, MaskCache, Note, Nudge, OutputNames, PHOTO_EXTENSIONS, Preset, PresetLibrary,
+    Reduced, Source, default_model_path, is_photo, photos_in, render, scaled_size,
 };
-use worker::{Opened, Reply, Request};
+use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
 
 /// Long edge of the rendered preview, in pixels.
 const PREVIEW_EDGE: u32 = 800;
+/// Long edge of list thumbnails, in pixels (drawn at half that, for sharp Retina display).
+const THUMB_EDGE: u32 = 112;
+/// Thumbnails rendered per frame, so a preset change doesn't stall the window.
+const THUMBS_PER_FRAME: usize = 4;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Headshot Studio")
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -35,6 +39,7 @@ fn main() -> eframe::Result {
                 &cc.egui_ctx,
                 default_model_path(),
                 PresetLibrary::default_path(),
+                MaskCache::default_dir().map(MaskCache::new),
             )))
         }),
     )
@@ -44,6 +49,53 @@ enum ModelState {
     Loading,
     Ready,
     Failed(String),
+}
+
+enum ItemState {
+    Waiting,
+    Ready(Box<Prepared>),
+    Failed(String),
+}
+
+/// One photo in the batch, with its own position adjustment.
+struct Item {
+    path: PathBuf,
+    state: ItemState,
+    nudge: Nudge,
+    /// Notes from the latest thumbnail render, for the list's warning marks.
+    notes: Vec<Note>,
+    thumb: Option<TextureHandle>,
+    thumb_dirty: bool,
+}
+
+impl Item {
+    fn prepared(&self) -> Option<&Prepared> {
+        match &self.state {
+            ItemState::Ready(prepared) => Some(prepared),
+            _ => None,
+        }
+    }
+
+    fn exportable(&self) -> bool {
+        self.prepared().is_some_and(|p| p.subject.is_some())
+    }
+
+    /// Notes worth showing the user (the fallback method is implied by the others).
+    fn warnings(&self) -> impl Iterator<Item = &Note> {
+        self.notes.iter().filter(|n| **n != Note::FellBack)
+    }
+}
+
+enum ExportState {
+    Idle,
+    Running {
+        done: usize,
+        total: usize,
+    },
+    Finished {
+        message: String,
+        failed: Vec<String>,
+    },
 }
 
 struct Studio {
@@ -57,26 +109,27 @@ struct Studio {
     preset: usize,
     /// The selected preset's background, loaded; an error if its pattern won't load.
     backdrop: Result<Backdrop, String>,
-
-    photo: Option<Opened>,
-    /// The photo being opened, if any; replies for other paths are stale.
-    opening: Option<PathBuf>,
-    open_error: Option<String>,
-
-    nudge: Nudge,
     transparent: bool,
+
+    items: Vec<Item>,
+    selected: Option<usize>,
 
     preview: Option<TextureHandle>,
     preview_dirty: bool,
+    /// Notes for the selected photo, from its preview render.
     notes: Vec<Note>,
 
-    export: Option<Receiver<Result<PathBuf, String>>>,
-    export_result: Option<Result<PathBuf, String>>,
+    export: ExportState,
 }
 
 impl Studio {
-    fn new(ctx: &egui::Context, model_path: PathBuf, presets_path: Option<PathBuf>) -> Self {
-        let (worker, replies) = worker::spawn(ctx.clone(), model_path);
+    fn new(
+        ctx: &egui::Context,
+        model_path: PathBuf,
+        presets_path: Option<PathBuf>,
+        mask_cache: Option<MaskCache>,
+    ) -> Self {
+        let (worker, replies) = worker::spawn(ctx.clone(), model_path, mask_cache);
         let mut studio = Self {
             worker,
             replies,
@@ -86,20 +139,19 @@ impl Studio {
             presets_error: None,
             preset: 0,
             backdrop: Err("no preset".into()),
-            photo: None,
-            opening: None,
-            open_error: None,
-            nudge: Nudge::default(),
             transparent: false,
+            items: Vec::new(),
+            selected: None,
             preview: None,
             preview_dirty: false,
             notes: Vec::new(),
-            export: None,
-            export_result: None,
+            export: ExportState::Idle,
         };
         studio.reload_presets();
         studio
     }
+
+    // ----- presets -----
 
     fn reload_presets(&mut self) {
         let loaded = self
@@ -110,7 +162,7 @@ impl Studio {
         match loaded {
             Ok(library) => {
                 // Keep the same preset selected by name if it still exists.
-                let previous = self.current_preset_name();
+                let previous = self.current_preset().map(|p| p.name.clone());
                 self.preset = previous
                     .and_then(|name| library.presets.iter().position(|p| p.name == name))
                     .unwrap_or(0);
@@ -125,55 +177,20 @@ impl Studio {
         self.load_backdrop();
     }
 
-    fn current_preset_name(&self) -> Option<String> {
-        let library = self.library.as_ref()?;
-        library.presets.get(self.preset).map(|p| p.name.clone())
+    fn current_preset(&self) -> Option<&Preset> {
+        self.library.as_ref()?.presets.get(self.preset)
     }
 
     fn load_backdrop(&mut self) {
-        self.backdrop = match &self.library {
-            Some(library) => match library.presets.get(self.preset) {
-                Some(preset) => Backdrop::from_background(&preset.background, library.base_dir())
-                    .map_err(|e| e.to_string()),
-                None => Err("the presets file has no presets".into()),
-            },
-            None => Err("presets didn't load".into()),
-        };
-        self.preview_dirty = true;
-    }
-
-    fn open(&mut self, path: PathBuf) {
-        self.open_error = None;
-        self.export_result = None;
-        self.opening = Some(path.clone());
-        // The worker only stops when the window closes, so this can't fail while we run.
-        let _ = self.worker.send(Request::Open(path));
-    }
-
-    fn poll(&mut self) {
-        while let Ok(reply) = self.replies.try_recv() {
-            match reply {
-                Reply::ModelReady => self.model = ModelState::Ready,
-                Reply::ModelFailed(error) => self.model = ModelState::Failed(error),
-                Reply::Opened(opened) if self.opening.as_ref() == Some(&opened.path) => {
-                    self.opening = None;
-                    self.nudge = Nudge::default();
-                    self.photo = Some(*opened);
-                    self.preview_dirty = true;
-                }
-                Reply::Failed { path, error } if self.opening.as_ref() == Some(&path) => {
-                    self.opening = None;
-                    self.open_error = Some(error);
-                }
-                Reply::Opened(_) | Reply::Failed { .. } => {} // superseded by a newer open
+        self.backdrop = match (&self.library, self.current_preset()) {
+            (Some(library), Some(preset)) => {
+                Backdrop::from_background(&preset.background, library.base_dir())
+                    .map_err(|e| e.to_string())
             }
-        }
-        if let Some(rx) = &self.export
-            && let Ok(result) = rx.try_recv()
-        {
-            self.export_result = Some(result);
-            self.export = None;
-        }
+            (Some(_), None) => Err("the presets file has no presets".into()),
+            (None, _) => Err("presets didn't load".into()),
+        };
+        self.look_changed();
     }
 
     fn active_backdrop(&self) -> Option<Backdrop> {
@@ -184,102 +201,282 @@ impl Studio {
         }
     }
 
-    /// Renders the preview from the reduced copy, with the same framing as export.
-    fn refresh_preview(&mut self, ctx: &egui::Context) {
-        self.preview_dirty = false;
-        let (Some(photo), Some(library), Some(backdrop)) =
-            (&self.photo, &self.library, self.active_backdrop())
-        else {
-            self.preview = None;
-            return;
-        };
-        let (Some(subject), Some(preset)) = (&photo.subject, library.presets.get(self.preset))
-        else {
-            self.preview = None;
-            self.notes.clear();
-            return;
-        };
-
-        let fit = PREVIEW_EDGE as f32 / preset.width.max(preset.height) as f32;
-        let (w, h) = (
-            ((preset.width as f32 * fit).round() as u32).max(1),
-            ((preset.height as f32 * fit).round() as u32).max(1),
-        );
-        let framing = frame(subject, &preset.framing, w, h, ScaleBy::HeadHeight);
-        let nudged = framing.nudged(self.nudge, w, h);
-        self.notes = framing.notes_for(subject, nudged, w, h);
-        let placement = nudged.for_reduced(photo.reduced.factor);
-        let image = compose(
-            &photo.reduced.photo,
-            &photo.reduced.mask,
-            &backdrop,
-            placement,
-            (w, h),
-            preset.circle,
-        );
-
-        let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
-        match &mut self.preview {
-            Some(texture) => texture.set(image, TextureOptions::LINEAR),
-            None => self.preview = Some(ctx.load_texture("preview", image, TextureOptions::LINEAR)),
+    /// The preset or background changed: every picture needs redrawing.
+    fn look_changed(&mut self) {
+        self.preview_dirty = true;
+        for item in &mut self.items {
+            item.thumb_dirty = true;
         }
     }
 
-    /// Asks where to save, then exports there.
-    fn choose_export(&mut self, ctx: &egui::Context) {
-        let (Some(photo), Some(name)) = (&self.photo, self.current_preset_name()) else {
+    // ----- photos -----
+
+    /// Adds photos, and the photos inside any folders, skipping ones already listed.
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        let mut photos = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                photos.extend(photos_in(&path).unwrap_or_default());
+            } else if is_photo(&path) {
+                photos.push(path);
+            }
+        }
+        for path in photos {
+            if self.items.iter().any(|item| item.path == path) {
+                continue;
+            }
+            // The worker only stops when the window closes, so this can't fail while we run.
+            let _ = self.worker.send(Request::Prepare(path.clone()));
+            self.items.push(Item {
+                path,
+                state: ItemState::Waiting,
+                nudge: Nudge::default(),
+                notes: Vec::new(),
+                thumb: None,
+                thumb_dirty: false,
+            });
+        }
+        if self.selected.is_none() && !self.items.is_empty() {
+            self.select(0);
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = Some(index);
+        self.preview_dirty = true;
+    }
+
+    fn remove_selected(&mut self) {
+        let Some(index) = self.selected else { return };
+        self.items.remove(index);
+        self.selected = if self.items.is_empty() {
+            None
+        } else {
+            Some(index.min(self.items.len() - 1))
+        };
+        self.preview_dirty = true;
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.selected = None;
+        self.preview_dirty = true;
+    }
+
+    fn selected_item(&self) -> Option<&Item> {
+        self.items.get(self.selected?)
+    }
+
+    /// Changes the selected photo's position adjustment.
+    fn set_nudge(&mut self, nudge: Nudge) {
+        if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
+            item.nudge = nudge;
+            item.thumb_dirty = true;
+            self.preview_dirty = true;
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok(reply) = self.replies.try_recv() {
+            match reply {
+                Reply::ModelReady => self.model = ModelState::Ready,
+                Reply::ModelFailed(error) => self.model = ModelState::Failed(error),
+                Reply::Prepared { path, result } => {
+                    // The photo may have been removed while it was being prepared.
+                    let Some(index) = self.items.iter().position(|item| item.path == path) else {
+                        continue;
+                    };
+                    let item = &mut self.items[index];
+                    item.state = match result {
+                        Ok(prepared) => ItemState::Ready(prepared),
+                        Err(error) => ItemState::Failed(error),
+                    };
+                    item.thumb_dirty = true;
+                    if self.selected == Some(index) {
+                        self.preview_dirty = true;
+                    }
+                }
+                Reply::ExportProgress { done, total } => {
+                    self.export = ExportState::Running { done, total };
+                }
+                Reply::ExportFinished { written, failed } => {
+                    let message = match written.as_slice() {
+                        [] => "Nothing was saved.".to_string(),
+                        [one] => format!("Saved {}", file_name(one)),
+                        many => format!(
+                            "Saved {} PNGs to {}",
+                            many.len(),
+                            many[0]
+                                .parent()
+                                .map_or_else(String::new, |d| d.display().to_string())
+                        ),
+                    };
+                    let failed = failed
+                        .into_iter()
+                        .map(|(path, error)| format!("{}: {error}", file_name(&path)))
+                        .collect();
+                    self.export = ExportState::Finished { message, failed };
+                }
+            }
+        }
+    }
+
+    // ----- drawing pictures -----
+
+    /// Renders a picture of `prepared` at `edge`, with the same framing as export.
+    fn draw(
+        &self,
+        prepared: &Prepared,
+        copy: &Reduced,
+        nudge: Nudge,
+        edge: u32,
+    ) -> Option<(ColorImage, Vec<Note>)> {
+        let subject = prepared.subject.as_ref()?;
+        let preset = self.current_preset()?;
+        let backdrop = self.active_backdrop()?;
+        let source = Source {
+            photo: &copy.photo,
+            mask: &copy.mask,
+            factor: copy.factor,
+            subject,
+        };
+        let look = Look {
+            preset,
+            backdrop: &backdrop,
+        };
+        let (w, h) = scaled_size(preset, edge);
+        let rendered = render(source, look, nudge, (w, h));
+        let image =
+            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rendered.image.as_raw());
+        Some((image, rendered.notes))
+    }
+
+    fn refresh_preview(&mut self, ctx: &egui::Context) {
+        self.preview_dirty = false;
+        let drawn = self.selected_item().and_then(|item| {
+            let prepared = item.prepared()?;
+            self.draw(prepared, &prepared.preview, item.nudge, PREVIEW_EDGE)
+        });
+        match drawn {
+            Some((image, notes)) => {
+                self.notes = notes;
+                match &mut self.preview {
+                    Some(texture) => texture.set(image, TextureOptions::LINEAR),
+                    None => {
+                        self.preview =
+                            Some(ctx.load_texture("preview", image, TextureOptions::LINEAR));
+                    }
+                }
+            }
+            None => {
+                self.notes.clear();
+                self.preview = None;
+            }
+        }
+    }
+
+    /// Redraws a few out-of-date thumbnails; returns true if more are waiting.
+    fn refresh_thumbs(&mut self, ctx: &egui::Context) -> bool {
+        let dirty: Vec<usize> = (0..self.items.len())
+            .filter(|&i| self.items[i].thumb_dirty)
+            .collect();
+        for &index in dirty.iter().take(THUMBS_PER_FRAME) {
+            let item = &self.items[index];
+            let drawn = item
+                .prepared()
+                .and_then(|prepared| self.draw(prepared, &prepared.thumb, item.nudge, THUMB_EDGE));
+            let item = &mut self.items[index];
+            item.thumb_dirty = false;
+            match drawn {
+                Some((image, notes)) => {
+                    item.notes = notes;
+                    match &mut item.thumb {
+                        Some(texture) => texture.set(image, TextureOptions::LINEAR),
+                        None => {
+                            let name = format!("thumb-{}", item.path.display());
+                            item.thumb =
+                                Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
+                        }
+                    }
+                }
+                None => {
+                    item.notes.clear();
+                    item.thumb = None;
+                }
+            }
+        }
+        dirty.len() > THUMBS_PER_FRAME
+    }
+
+    // ----- export -----
+
+    fn can_export(&self) -> bool {
+        self.active_backdrop().is_some()
+            && self.current_preset().is_some()
+            && !matches!(self.export, ExportState::Running { .. })
+    }
+
+    /// Saves the selected photo after asking where.
+    fn export_selected(&mut self) {
+        let (Some(item), Some(preset)) = (self.selected_item(), self.current_preset()) else {
             return;
         };
-        let suggested = format!("{}-{}.png", stem(&photo.path), slug(&name));
+        let suggested = OutputNames::default().next(&item.path, &preset.name);
         if let Some(target) = rfd::FileDialog::new()
             .set_file_name(suggested)
             .add_filter("PNG image", &["png"])
             .save_file()
         {
-            self.export_to(ctx, target);
+            let job = ExportJob {
+                photo: item.path.clone(),
+                target,
+                nudge: item.nudge,
+            };
+            self.start_export(vec![job]);
         }
     }
 
-    /// Renders at full size on a background thread and saves to `target`.
-    fn export_to(&mut self, ctx: &egui::Context, target: PathBuf) {
-        let (Some(photo), Some(library), Some(backdrop)) =
-            (&self.photo, &self.library, self.active_backdrop())
+    /// Saves every ready photo into a folder after asking which.
+    fn export_all(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.export_all_to(&folder);
+        }
+    }
+
+    fn export_all_to(&mut self, folder: &Path) {
+        let Some(preset) = self.current_preset() else {
+            return;
+        };
+        let mut names = OutputNames::default();
+        let jobs = self
+            .items
+            .iter()
+            .filter(|item| item.exportable())
+            .map(|item| ExportJob {
+                photo: item.path.clone(),
+                target: folder.join(names.next(&item.path, &preset.name)),
+                nudge: item.nudge,
+            })
+            .collect();
+        self.start_export(jobs);
+    }
+
+    fn start_export(&mut self, jobs: Vec<ExportJob>) {
+        let (Some(preset), Some(backdrop)) =
+            (self.current_preset().cloned(), self.active_backdrop())
         else {
             return;
         };
-        let (Some(subject), Some(preset)) = (
-            photo.subject.clone(),
-            library.presets.get(self.preset).cloned(),
-        ) else {
-            return;
-        };
-
-        let (photo_full, mask_full) = (Arc::clone(&photo.photo), Arc::clone(&photo.mask));
-        let nudge = self.nudge;
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let (w, h) = (preset.width, preset.height);
-            let placement =
-                frame(&subject, &preset.framing, w, h, ScaleBy::HeadHeight).nudged(nudge, w, h);
-            let image = compose(
-                &photo_full,
-                &mask_full,
-                &backdrop,
-                placement,
-                (w, h),
-                preset.circle,
-            );
-            let result = image
-                .save(&target)
-                .map(|()| target.clone())
-                .map_err(|e| format!("could not write {}: {e}", target.display()));
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.export = Some(rx);
-        self.export_result = None;
+        let total = jobs.len();
+        let _ = self.worker.send(Request::Export(Box::new(ExportBatch {
+            preset,
+            backdrop,
+            jobs,
+        })));
+        self.export = ExportState::Running { done: 0, total };
     }
+
+    // ----- panels -----
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
@@ -302,37 +499,66 @@ impl Studio {
         }
         ui.separator();
 
-        // Photo
-        ui.strong("Photo");
-        if ui.button("Open photo…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Images", &["jpg", "jpeg", "png"])
-                .pick_file()
-        {
-            self.open(path);
-        }
-        ui.small("Or drop a JPEG or PNG onto the window.");
-        if let Some(path) = &self.opening {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Finding the person in {}…", file_name(path)));
-            });
-        } else if let Some(photo) = &self.photo {
-            ui.label(format!(
-                "{} ({:.1}s)",
-                file_name(&photo.path),
-                photo.seconds
-            ));
-            if photo.subject.is_none() {
-                ui.colored_label(ui.visuals().warn_fg_color, "No person found in this photo.");
-            }
-        }
-        if let Some(error) = &self.open_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
+        self.photos_section(ui);
         ui.separator();
+        self.look_section(ui);
+        ui.separator();
+        self.position_section(ui);
+        ui.separator();
+        self.export_section(ui);
+    }
 
-        // Look
+    fn photos_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Photos");
+        ui.horizontal(|ui| {
+            if ui.button("Add photos…").clicked()
+                && let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Images", &PHOTO_EXTENSIONS)
+                    .pick_files()
+            {
+                self.add(paths);
+            }
+            if ui.button("Add folder…").clicked()
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+            {
+                self.add(vec![folder]);
+            }
+        });
+        ui.small("Or drop photos or folders onto the window.");
+        if !self.items.is_empty() {
+            let waiting = self
+                .items
+                .iter()
+                .filter(|i| matches!(i.state, ItemState::Waiting))
+                .count();
+            let to_check = self
+                .items
+                .iter()
+                .filter(|i| i.warnings().next().is_some())
+                .count();
+            let mut summary = format!("{} photos", self.items.len());
+            if waiting > 0 {
+                summary.push_str(&format!(", {waiting} still being prepared"));
+            }
+            if to_check > 0 {
+                summary.push_str(&format!(", {to_check} to check"));
+            }
+            ui.label(summary);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.selected.is_some(), egui::Button::new("Remove"))
+                    .clicked()
+                {
+                    self.remove_selected();
+                }
+                if ui.button("Clear all").clicked() {
+                    self.clear();
+                }
+            });
+        }
+    }
+
+    fn look_section(&mut self, ui: &mut egui::Ui) {
         ui.strong("Look");
         let mut selected = self.preset;
         if let Some(library) = &self.library {
@@ -372,7 +598,7 @@ impl Studio {
             .checkbox(&mut self.transparent, "Transparent background")
             .changed()
         {
-            self.preview_dirty = true;
+            self.look_changed();
         }
         if ui.small_button("Reload presets").clicked() {
             self.reload_presets();
@@ -387,83 +613,170 @@ impl Studio {
                 .wrap(),
             );
         }
-        ui.separator();
+    }
 
-        // Position
-        ui.strong("Position");
+    fn position_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Position (this photo)");
+        let Some(item) = self.selected_item() else {
+            ui.small("Select a photo to adjust it.");
+            return;
+        };
         ui.small("Drag the preview to move; scroll or pinch to resize.");
+        let mut nudge = item.nudge;
         let mut changed = false;
         changed |= ui
-            .add(egui::Slider::new(&mut self.nudge.x, -0.5..=0.5).text("Left / right"))
+            .add(egui::Slider::new(&mut nudge.x, -0.5..=0.5).text("Left / right"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut self.nudge.y, -0.5..=0.5).text("Up / down"))
+            .add(egui::Slider::new(&mut nudge.y, -0.5..=0.5).text("Up / down"))
             .changed();
         changed |= ui
             .add(
-                egui::Slider::new(&mut self.nudge.zoom, 0.5..=2.0)
+                egui::Slider::new(&mut nudge.zoom, 0.5..=2.0)
                     .logarithmic(true)
                     .text("Size"),
             )
             .changed();
         if ui.button("Reset position").clicked() {
-            self.nudge = Nudge::default();
+            nudge = Nudge::default();
             changed = true;
         }
         if changed {
-            self.preview_dirty = true;
+            self.set_nudge(nudge);
         }
 
-        let notes: Vec<_> = self
+        let warnings: Vec<_> = self
             .notes
             .iter()
             .filter(|n| **n != Note::FellBack)
             .collect();
-        if !notes.is_empty() {
+        if !warnings.is_empty() {
             ui.add_space(6.0);
             ui.colored_label(ui.visuals().warn_fg_color, "Check this one:");
-            for note in notes {
+            for note in warnings {
                 ui.label(format!("• {}", note.message()));
             }
         }
-        ui.separator();
+    }
 
-        // Export
-        let can_export = self.photo.as_ref().is_some_and(|p| p.subject.is_some())
-            && self.active_backdrop().is_some()
-            && self.export.is_none();
-        if ui
-            .add_enabled(can_export, egui::Button::new("Export PNG…"))
-            .clicked()
-        {
-            self.choose_export(&ui.ctx().clone());
-        }
-        if self.export.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Exporting…");
-            });
-        }
-        match &self.export_result {
-            Some(Ok(path)) => {
-                ui.label(format!("Saved {}", file_name(path)));
+    fn export_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Export");
+        let ready = self.items.iter().filter(|i| i.exportable()).count();
+        let selected_ready = self.selected_item().is_some_and(Item::exportable);
+        let can_export = self.can_export();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    can_export && selected_ready,
+                    egui::Button::new("Export this photo…"),
+                )
+                .clicked()
+            {
+                self.export_selected();
             }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui
+                .add_enabled(
+                    can_export && ready > 0,
+                    egui::Button::new(format!("Export all ({ready})…")),
+                )
+                .clicked()
+            {
+                self.export_all();
             }
-            None => {}
+        });
+        match &self.export {
+            ExportState::Idle => {}
+            ExportState::Running { done, total } => {
+                ui.add(
+                    egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
+                        .text(format!("Exporting {done} of {total}…")),
+                );
+            }
+            ExportState::Finished { message, failed } => {
+                ui.add(egui::Label::new(message.as_str()).wrap());
+                for failure in failed {
+                    ui.colored_label(ui.visuals().error_fg_color, failure);
+                }
+            }
+        }
+    }
+
+    fn photo_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.strong(format!("Photos ({})", self.items.len()));
+        ui.add_space(4.0);
+        let thumb_size = vec2(THUMB_EDGE as f32 / 2.0, THUMB_EDGE as f32 / 2.0);
+        let mut clicked = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (index, item) in self.items.iter().enumerate() {
+                let name = file_name(&item.path);
+                ui.horizontal(|ui| {
+                    match &item.thumb {
+                        Some(texture) => {
+                            let image = egui::Image::new((texture.id(), thumb_size))
+                                .alt_text(format!("Thumbnail of {name}"))
+                                .sense(Sense::click());
+                            if ui.add(image).clicked() {
+                                clicked = Some(index);
+                            }
+                        }
+                        None => {
+                            let (rect, _) = ui.allocate_exact_size(thumb_size, Sense::hover());
+                            if matches!(item.state, ItemState::Waiting) {
+                                ui.put(rect, egui::Spinner::new());
+                            }
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        if ui
+                            .selectable_label(self.selected == Some(index), &name)
+                            .clicked()
+                        {
+                            clicked = Some(index);
+                        }
+                        let (status, colour) = match &item.state {
+                            ItemState::Waiting => ("Finding the person…".to_string(), None),
+                            ItemState::Failed(error) => (
+                                format!("Failed: {error}"),
+                                Some(ui.visuals().error_fg_color),
+                            ),
+                            ItemState::Ready(prepared) if prepared.subject.is_none() => {
+                                ("No person found".into(), Some(ui.visuals().warn_fg_color))
+                            }
+                            ItemState::Ready(_) if item.warnings().next().is_some() => {
+                                ("Check this one".into(), Some(ui.visuals().warn_fg_color))
+                            }
+                            ItemState::Ready(_) if item.nudge != Nudge::default() => {
+                                ("Adjusted".into(), None)
+                            }
+                            ItemState::Ready(_) => ("Ready".into(), None),
+                        };
+                        let text = egui::RichText::new(status).small();
+                        ui.add(
+                            egui::Label::new(match colour {
+                                Some(colour) => text.color(colour),
+                                None => text.weak(),
+                            })
+                            .truncate(),
+                        );
+                    });
+                });
+            }
+        });
+        if let Some(index) = clicked {
+            self.select(index);
         }
     }
 
     fn preview_area(&mut self, ui: &mut egui::Ui) {
         let Some(texture) = &self.preview else {
-            ui.centered_and_justified(|ui| {
-                ui.label(if self.photo.is_some() {
-                    "Nothing to show for this photo."
-                } else {
-                    "Open a photo, or drop one here."
-                });
-            });
+            let message = match self.selected_item().map(|item| &item.state) {
+                None => "Add photos, or drop them here.",
+                Some(ItemState::Waiting) => "Finding the person…",
+                Some(ItemState::Failed(_)) => "This photo couldn't be opened.",
+                Some(ItemState::Ready(_)) => "Nothing to show for this photo.",
+            };
+            ui.centered_and_justified(|ui| ui.label(message));
             return;
         };
 
@@ -491,19 +804,45 @@ impl Studio {
         } else {
             CursorIcon::Grab
         });
+        let Some(mut nudge) = self.selected_item().map(|item| item.nudge) else {
+            return;
+        };
+        let mut changed = false;
         let drag = response.drag_delta();
         if drag != egui::Vec2::ZERO {
-            self.nudge.x += drag.x / rect.width();
-            self.nudge.y += drag.y / rect.height();
-            self.preview_dirty = true;
+            nudge.x += drag.x / rect.width();
+            nudge.y += drag.y / rect.height();
+            changed = true;
         }
         if response.hovered() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let factor = pinch * (scroll * 0.002).exp();
             if (factor - 1.0).abs() > f32::EPSILON {
-                self.nudge.zoom = (self.nudge.zoom * factor).clamp(0.5, 2.0);
-                self.preview_dirty = true;
+                nudge.zoom = (nudge.zoom * factor).clamp(0.5, 2.0);
+                changed = true;
             }
+        }
+        if changed {
+            self.set_nudge(nudge);
+        }
+    }
+
+    /// Up and down arrows move through the list when no control has the keyboard.
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        if self.items.is_empty() || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let (up, down) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+            )
+        });
+        let current = self.selected.unwrap_or(0);
+        if up && current > 0 {
+            self.select(current - 1);
+        } else if down && current + 1 < self.items.len() {
+            self.select(current + 1);
         }
     }
 }
@@ -512,22 +851,36 @@ impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.keyboard(&ctx);
 
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
-        if let Some(path) = dropped {
-            self.open(path);
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_owned())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add(dropped);
         }
 
         egui::Panel::left("controls")
             .resizable(false)
-            .exact_size(290.0)
+            .exact_size(300.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
             });
+        egui::Panel::right("photos")
+            .resizable(false)
+            .exact_size(250.0)
+            .show(ui, |ui| self.photo_list(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_area(ui));
 
         if self.preview_dirty {
             self.refresh_preview(&ctx);
+            ctx.request_repaint();
+        }
+        if self.refresh_thumbs(&ctx) {
             ctx.request_repaint();
         }
     }
@@ -556,19 +909,5 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-fn stem(path: &Path) -> String {
-    path.file_stem()
-        .map_or_else(|| "headshot".into(), |s| s.to_string_lossy().into_owned())
-}
-
 #[cfg(test)]
 mod tests;
-
-/// "Navy circle" -> "navy-circle", for file names.
-fn slug(name: &str) -> String {
-    name.split(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join("-")
-}

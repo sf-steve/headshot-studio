@@ -1,43 +1,69 @@
-//! A background thread that owns the model and does the slow work on each photo,
-//! so the window never freezes.
+//! A background thread that owns the model and does the slow work, so the window never
+//! freezes. Requests are handled in the order they arrive.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Instant, SystemTime};
 
-use headshot_core::{Mask, Photo, Reduced, Segmenter, Subject, analyse, load};
+use headshot_core::{
+    Backdrop, Look, Mask, MaskCache, Nudge, Photo, Preset, Reduced, Segmenter, Source, Subject,
+    analyse, load, render,
+};
 
-/// Long edge of the copy used for the live preview.
-const PREVIEW_SOURCE_EDGE: u32 = 1600;
+/// Long edge of the copy kept for the live preview.
+const PREVIEW_SOURCE_EDGE: u32 = 1280;
+/// Long edge of the copy kept for list thumbnails.
+const THUMB_SOURCE_EDGE: u32 = 320;
 
 pub enum Request {
-    Open(PathBuf),
+    /// Load a photo, find the person, and make the small copies the window needs.
+    Prepare(PathBuf),
+    /// Render photos at full size and save them.
+    Export(Box<ExportBatch>),
+}
+
+pub struct ExportBatch {
+    pub preset: Preset,
+    pub backdrop: Backdrop,
+    pub jobs: Vec<ExportJob>,
+}
+
+pub struct ExportJob {
+    pub photo: PathBuf,
+    pub target: PathBuf,
+    pub nudge: Nudge,
 }
 
 pub enum Reply {
     ModelReady,
     ModelFailed(String),
-    Opened(Box<Opened>),
-    Failed { path: PathBuf, error: String },
+    Prepared {
+        path: PathBuf,
+        result: Result<Box<Prepared>, String>,
+    },
+    ExportProgress {
+        done: usize,
+        total: usize,
+    },
+    ExportFinished {
+        written: Vec<PathBuf>,
+        failed: Vec<(PathBuf, String)>,
+    },
 }
 
-/// A photo ready to frame: full size for export, reduced for the preview.
-pub struct Opened {
-    pub path: PathBuf,
-    pub photo: Arc<Photo>,
-    pub mask: Arc<Mask>,
-    pub reduced: Reduced,
+/// Only small copies are kept, so a big batch doesn't fill memory. Export reloads the
+/// full-size photo, and its mask comes from the cache.
+pub struct Prepared {
+    pub preview: Reduced,
+    pub thumb: Reduced,
     /// `None` if no person was found.
     pub subject: Option<Subject>,
-    pub seconds: f32,
 }
 
 /// Starts the worker. It loads the model straight away, then handles requests in order.
 pub fn spawn(
     ctx: eframe::egui::Context,
     model_path: PathBuf,
+    mask_cache: Option<MaskCache>,
 ) -> (Sender<Request>, Receiver<Reply>) {
     let (request_tx, request_rx) = channel::<Request>();
     let (reply_tx, reply_rx) = channel::<Reply>();
@@ -49,28 +75,40 @@ pub fn spawn(
             ctx.request_repaint();
         };
 
-        let mut segmenter = match Segmenter::new(&model_path) {
-            Ok(segmenter) => {
-                send(Reply::ModelReady);
-                Some(segmenter)
-            }
-            Err(error) => {
-                send(Reply::ModelFailed(error.to_string()));
-                None
-            }
+        let mut masks = Masks {
+            cache: mask_cache,
+            segmenter: match Segmenter::new(&model_path) {
+                Ok(segmenter) => {
+                    send(Reply::ModelReady);
+                    Some(segmenter)
+                }
+                Err(error) => {
+                    send(Reply::ModelFailed(error.to_string()));
+                    None
+                }
+            },
         };
-        // Masks by (path, modified time), so reopening a photo skips the model,
-        // but a changed file is segmented again.
-        let mut masks: HashMap<(PathBuf, SystemTime), Arc<Mask>> = HashMap::new();
 
         for request in request_rx {
             match request {
-                Request::Open(path) => {
-                    let reply = match open(&path, segmenter.as_mut(), &mut masks) {
-                        Ok(opened) => Reply::Opened(Box::new(opened)),
-                        Err(error) => Reply::Failed { path, error },
-                    };
-                    send(reply);
+                Request::Prepare(path) => {
+                    let result = prepare(&path, &mut masks).map(Box::new);
+                    send(Reply::Prepared { path, result });
+                }
+                Request::Export(batch) => {
+                    let total = batch.jobs.len();
+                    let (mut written, mut failed) = (Vec::new(), Vec::new());
+                    for (done, job) in batch.jobs.iter().enumerate() {
+                        match export(job, &batch.preset, &batch.backdrop, &mut masks) {
+                            Ok(()) => written.push(job.target.clone()),
+                            Err(error) => failed.push((job.photo.clone(), error)),
+                        }
+                        send(Reply::ExportProgress {
+                            done: done + 1,
+                            total,
+                        });
+                    }
+                    send(Reply::ExportFinished { written, failed });
                 }
             }
         }
@@ -79,36 +117,62 @@ pub fn spawn(
     (request_tx, reply_rx)
 }
 
-fn open(
-    path: &Path,
-    segmenter: Option<&mut Segmenter>,
-    masks: &mut HashMap<(PathBuf, SystemTime), Arc<Mask>>,
-) -> Result<Opened, String> {
-    let started = Instant::now();
-    let photo = load(path).map_err(|e| e.to_string())?;
-    let modified = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let key = (path.to_owned(), modified);
+struct Masks {
+    cache: Option<MaskCache>,
+    segmenter: Option<Segmenter>,
+}
 
-    let mask = match masks.get(&key) {
-        Some(mask) => Arc::clone(mask),
-        None => {
-            let segmenter = segmenter.ok_or("the model isn't available")?;
-            let mask = Arc::new(segmenter.segment(&photo).map_err(|e| e.to_string())?);
-            masks.insert(key, Arc::clone(&mask));
-            mask
+impl Masks {
+    /// The cached mask if it still fits the photo; otherwise runs the model and caches it.
+    fn get(&mut self, path: &Path, photo: &Photo) -> Result<Mask, String> {
+        if let Some(mask) = self.cache.as_ref().and_then(|c| c.get(path))
+            && mask.dimensions() == photo.dimensions()
+        {
+            return Ok(mask);
         }
-    };
+        let segmenter = self.segmenter.as_mut().ok_or("the model isn't available")?;
+        let mask = segmenter.segment(photo).map_err(|e| e.to_string())?;
+        if let Some(cache) = &self.cache {
+            // A cache that can't be written only costs speed later; carry on.
+            let _ = cache.put(path, &mask);
+        }
+        Ok(mask)
+    }
+}
 
-    let reduced = Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE);
-    let subject = analyse(&mask);
-    Ok(Opened {
-        path: path.to_owned(),
-        photo: Arc::new(photo),
-        mask,
-        reduced,
-        subject,
-        seconds: started.elapsed().as_secs_f32(),
+fn prepare(path: &Path, masks: &mut Masks) -> Result<Prepared, String> {
+    let photo = load(path).map_err(|e| e.to_string())?;
+    let mask = masks.get(path, &photo)?;
+    Ok(Prepared {
+        preview: Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE),
+        thumb: Reduced::new(&photo, &mask, THUMB_SOURCE_EDGE),
+        subject: analyse(&mask),
     })
+}
+
+fn export(
+    job: &ExportJob,
+    preset: &Preset,
+    backdrop: &Backdrop,
+    masks: &mut Masks,
+) -> Result<(), String> {
+    let photo = load(&job.photo).map_err(|e| e.to_string())?;
+    let mask = masks.get(&job.photo, &photo)?;
+    let subject = analyse(&mask).ok_or("no person found")?;
+    let source = Source {
+        photo: &photo,
+        mask: &mask,
+        factor: 1.0,
+        subject: &subject,
+    };
+    let rendered = render(
+        source,
+        Look { preset, backdrop },
+        job.nudge,
+        (preset.width, preset.height),
+    );
+    rendered
+        .image
+        .save(&job.target)
+        .map_err(|e| format!("could not write {}: {e}", job.target.display()))
 }

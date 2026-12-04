@@ -1,7 +1,7 @@
 //! UI tests that drive the real `Studio` through egui's test harness: clicks, drags and
 //! scrolls go through the same input path as the mouse.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Pos2, Vec2, pos2, vec2};
@@ -10,9 +10,9 @@ use egui_kittest::kittest::Queryable;
 
 use super::*;
 
-const WINDOW: Vec2 = vec2(1120.0, 780.0);
-/// Middle of the preview area (right of the 290px controls panel).
-const PREVIEW_CENTRE: Pos2 = pos2(705.0, 390.0);
+const WINDOW: Vec2 = vec2(1280.0, 800.0);
+/// Middle of the preview area (between the 300px controls and the 250px photo list).
+const PREVIEW_CENTRE: Pos2 = pos2(665.0, 400.0);
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("headshot-app-{name}-{}", std::process::id()));
@@ -34,19 +34,27 @@ fn wait_until(
         harness.step();
         std::thread::sleep(Duration::from_millis(20));
     }
-    harness.step();
+    harness.run_steps(2);
+}
+
+fn studio_without_model(dir: &Path) -> Harness<'static, Studio> {
+    let dir = dir.to_owned();
+    Harness::builder()
+        .with_size(WINDOW)
+        .build_eframe(move |cc| {
+            Studio::new(
+                &cc.egui_ctx,
+                dir.join("no-model.onnx"),
+                Some(dir.join("presets.json")),
+                None,
+            )
+        })
 }
 
 #[test]
 fn starts_with_seeded_presets_and_explains_a_missing_model() {
     let dir = temp_dir("start");
-    let mut harness = Harness::builder().with_size(WINDOW).build_eframe(|cc| {
-        Studio::new(
-            &cc.egui_ctx,
-            dir.join("no-model.onnx"),
-            Some(dir.join("presets.json")),
-        )
-    });
+    let mut harness = studio_without_model(&dir);
     wait_until(
         &mut harness,
         "the model to fail",
@@ -54,126 +62,162 @@ fn starts_with_seeded_presets_and_explains_a_missing_model() {
         |s| matches!(s.model, ModelState::Failed(_)),
     );
 
-    harness.get_by_label("Open a photo, or drop one here.");
+    harness.get_by_label("Add photos, or drop them here.");
     harness.get_by_label("Preset");
     assert_eq!(
-        harness.state().current_preset_name().as_deref(),
+        harness.state().current_preset().map(|p| p.name.as_str()),
         Some("Navy")
     );
     let error = harness.get_by_label_contains("Model unavailable");
     assert!(format!("{error:?}").contains("fetch-model"));
+    drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Drives a whole session with the real model and writes screenshots. Needs the model
-/// file and a photo, so it only runs when asked:
+#[test]
+fn adds_each_photo_once_skips_other_files_and_lists_failures() {
+    let dir = temp_dir("add");
+    let photos = dir.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("broken.jpg"), b"not a photo").unwrap();
+    std::fs::write(photos.join("notes.txt"), b"not a photo either").unwrap();
+
+    let mut harness = studio_without_model(&dir);
+    // The folder, plus the same photo again directly: it should only appear once.
+    harness
+        .state_mut()
+        .add(vec![photos.clone(), photos.join("broken.jpg")]);
+    assert_eq!(harness.state().items.len(), 1);
+    assert_eq!(harness.state().selected, Some(0));
+
+    wait_until(
+        &mut harness,
+        "the photo to fail",
+        Duration::from_secs(10),
+        |s| matches!(s.items[0].state, ItemState::Failed(_)),
+    );
+    harness.get_by_label("broken.jpg");
+    harness.get_by_label_contains("Failed:");
+    harness.get_by_label("This photo couldn't be opened.");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Drives a batch session with the real model and writes screenshots. Needs the model
+/// file and a folder of headshots, so it only runs when asked:
 ///
-///     HEADSHOT_TEST_PHOTO=/path/to/headshot.jpg HEADSHOT_TEST_OUT=/tmp/shots \
+///     HEADSHOT_TEST_FOLDER=/path/to/headshots HEADSHOT_TEST_OUT=/tmp/shots \
 ///       cargo test --release -p headshot-studio -- --ignored --nocapture
 #[test]
-#[ignore = "needs the model and HEADSHOT_TEST_PHOTO; run with --ignored"]
-fn drive_a_session_end_to_end() {
-    let photo: PathBuf = std::env::var_os("HEADSHOT_TEST_PHOTO")
-        .expect("set HEADSHOT_TEST_PHOTO to a headshot")
+#[ignore = "needs the model and HEADSHOT_TEST_FOLDER; run with --ignored"]
+fn drive_a_batch_session_end_to_end() {
+    let folder: PathBuf = std::env::var_os("HEADSHOT_TEST_FOLDER")
+        .expect("set HEADSHOT_TEST_FOLDER to a folder of headshots")
         .into();
     let out: PathBuf =
         std::env::var_os("HEADSHOT_TEST_OUT").map_or_else(|| temp_dir("shots"), PathBuf::from);
     std::fs::create_dir_all(&out).unwrap();
-    let presets = temp_dir("presets").join("presets.json");
+    let scratch = temp_dir("session");
     let shot = |harness: &mut Harness<'_, Studio>, name: &str| {
         let path = out.join(format!("{name}.png"));
         harness.render().unwrap().save(&path).unwrap();
         println!("screenshot: {}", path.display());
     };
 
+    let cache = scratch.join("masks");
+    let presets = scratch.join("presets.json");
     let mut harness = Harness::builder()
         .with_size(WINDOW)
         .wgpu()
-        .build_eframe(|cc| Studio::new(&cc.egui_ctx, default_model_path(), Some(presets.clone())));
+        .build_eframe(|cc| {
+            Studio::new(
+                &cc.egui_ctx,
+                default_model_path(),
+                Some(presets.clone()),
+                Some(MaskCache::new(cache.clone())),
+            )
+        });
     wait_until(&mut harness, "the model", Duration::from_secs(60), |s| {
         matches!(s.model, ModelState::Ready)
     });
 
-    // Open: the same call the file picker and drag-and-drop make.
-    harness.state_mut().open(photo.clone());
+    // Add the folder: the same call "Add folder…" and drag-and-drop make.
+    harness.state_mut().add(vec![folder.clone()]);
+    let count = harness.state().items.len();
+    assert!(count >= 3, "need at least three photos in the folder");
     wait_until(
         &mut harness,
-        "segmentation",
-        Duration::from_secs(120),
-        |s| s.photo.is_some() && s.preview.is_some(),
+        "every photo",
+        Duration::from_secs(20 * count as u64),
+        |s| {
+            s.items
+                .iter()
+                .all(|i| !matches!(i.state, ItemState::Waiting) && !i.thumb_dirty)
+        },
     );
-    shot(&mut harness, "1-opened");
+    shot(&mut harness, "1-batch-loaded");
 
-    // Switch preset through the combo box.
-    harness.get_by_label("Preset").click();
-    harness.run_steps(4); // the popup opens over the next frames
-    harness.get_by_label("Sunrise").click();
-    harness.run_steps(4);
-    assert_eq!(
-        harness.state().current_preset_name().as_deref(),
-        Some("Sunrise")
-    );
-    shot(&mut harness, "2-sunrise");
-
-    // Drag the preview right and down, then scroll to shrink.
+    // Select the second photo by clicking its name, then drag it down.
+    let second = file_name(&harness.state().items[1].path);
+    harness.get_by_label(&second).click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().selected, Some(1));
     harness.drag_at(PREVIEW_CENTRE);
     harness.step();
     for i in 1..=10 {
-        harness.hover_at(PREVIEW_CENTRE + vec2(i as f32 * 8.0, i as f32 * 4.0));
+        harness.hover_at(PREVIEW_CENTRE + vec2(0.0, i as f32 * 6.0));
         harness.step();
     }
-    harness.drop_at(PREVIEW_CENTRE + vec2(80.0, 40.0));
-    harness.step();
-    harness.hover_at(PREVIEW_CENTRE);
-    harness.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, -150.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: egui::Modifiers::NONE,
-    });
-    for _ in 0..30 {
-        harness.step(); // smooth scrolling arrives over several frames
-    }
-    let nudge = harness.state().nudge;
+    harness.drop_at(PREVIEW_CENTRE + vec2(0.0, 60.0));
+    harness.run_steps(3);
+    let nudges: Vec<Nudge> = harness.state().items.iter().map(|i| i.nudge).collect();
+    assert!(nudges[1].y > 0.03, "drag didn't move the selected photo");
     assert!(
-        nudge.x > 0.03 && nudge.y > 0.01,
-        "drag didn't move: {nudge:?}"
+        nudges
+            .iter()
+            .enumerate()
+            .all(|(i, n)| i == 1 || *n == Nudge::default()),
+        "other photos must keep their own positions"
     );
-    assert!(nudge.zoom < 0.95, "scroll didn't shrink: {nudge:?}");
-    assert!(
-        harness.state().notes.contains(&Note::EdgeShows),
-        "shrinking should reveal the photo's bottom edge"
-    );
-    shot(&mut harness, "3-nudged");
 
-    // Circle preset with a transparent background.
+    // Down arrow moves to the next photo.
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(3);
+    assert_eq!(harness.state().selected, Some(2));
+
+    // Change the preset for the whole batch.
     harness.get_by_label("Preset").click();
     harness.run_steps(4);
-    harness.get_by_label("Navy circle").click();
-    harness.run_steps(4);
-    harness.get_by_label("Transparent background").click();
-    harness.run_steps(4);
-    assert!(harness.state().transparent);
-    shot(&mut harness, "4-circle-transparent");
+    harness.get_by_label("Dots").click();
+    wait_until(
+        &mut harness,
+        "thumbnails to redraw",
+        Duration::from_secs(10),
+        |s| s.items.iter().all(|i| !i.thumb_dirty),
+    );
+    shot(&mut harness, "2-dots-adjusted");
 
-    // Export: everything after the save dialog.
-    let target = out.join("export.png");
-    let _ = std::fs::remove_file(&target);
-    let ctx = harness.ctx.clone();
-    harness.state_mut().export_to(&ctx, target.clone());
-    wait_until(&mut harness, "the export", Duration::from_secs(30), |s| {
-        s.export_result.is_some()
-    });
-    assert!(matches!(&harness.state().export_result, Some(Ok(path)) if path == &target));
-    let exported = image_size(&target);
-    assert_eq!(exported, (800, 800), "Navy circle is 800x800");
-    shot(&mut harness, "5-exported");
-}
-
-fn image_size(path: &Path) -> (u32, u32) {
-    let bytes = std::fs::read(path).unwrap();
-    // PNG: width and height are big-endian u32s at bytes 16..24.
-    let read = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-    (read(16), read(20))
+    // Export all: everything after the folder dialog.
+    let exported = out.join("exported");
+    let _ = std::fs::remove_dir_all(&exported);
+    std::fs::create_dir_all(&exported).unwrap();
+    let exportable = harness
+        .state()
+        .items
+        .iter()
+        .filter(|i| i.exportable())
+        .count();
+    harness.state_mut().export_all_to(&exported);
+    wait_until(
+        &mut harness,
+        "the export",
+        Duration::from_secs(10 * count as u64),
+        |s| matches!(s.export, ExportState::Finished { .. }),
+    );
+    let files = std::fs::read_dir(&exported).unwrap().count();
+    assert_eq!(files, exportable);
+    harness.get_by_label_contains(&format!("Saved {exportable} PNGs"));
+    shot(&mut harness, "3-exported");
+    drop(harness);
+    std::fs::remove_dir_all(&scratch).unwrap();
 }
