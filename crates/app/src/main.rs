@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use headshot_core::{
     Backdrop, Look, MaskCache, Note, Nudge, OutputNames, PHOTO_EXTENSIONS, Preset, PresetLibrary,
-    Reduced, Source, default_model_path, is_photo, photos_in, render, scaled_size,
+    Quality, Reduced, Source, default_model_path, is_photo, photos_in, render, scaled_size,
 };
 use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
 
@@ -35,11 +35,13 @@ fn main() -> eframe::Result {
         "Headshot Studio",
         options,
         Box::new(|cc| {
+            let model = default_model_path();
+            let masks = MaskCache::default_dir().map(|dir| MaskCache::new(dir, &model));
             Ok(Box::new(Studio::new(
                 &cc.egui_ctx,
-                default_model_path(),
+                model,
                 PresetLibrary::default_path(),
-                MaskCache::default_dir().map(MaskCache::new),
+                masks,
             )))
         }),
     )
@@ -116,6 +118,10 @@ struct Studio {
 
     preview: Option<TextureHandle>,
     preview_dirty: bool,
+    /// The selected photo's position changed this frame (a drag, scroll or slider).
+    moving: bool,
+    /// The preview was drawn without edge cleaning, to keep up while moving.
+    preview_is_draft: bool,
     /// Notes for the selected photo, from its preview render.
     notes: Vec<Note>,
 
@@ -144,6 +150,8 @@ impl Studio {
             selected: None,
             preview: None,
             preview_dirty: false,
+            moving: false,
+            preview_is_draft: false,
             notes: Vec::new(),
             export: ExportState::Idle,
         };
@@ -273,6 +281,7 @@ impl Studio {
             item.nudge = nudge;
             item.thumb_dirty = true;
             self.preview_dirty = true;
+            self.moving = true;
         }
     }
 
@@ -330,6 +339,7 @@ impl Studio {
         copy: &Reduced,
         nudge: Nudge,
         edge: u32,
+        quality: Quality,
     ) -> Option<(ColorImage, Vec<Note>)> {
         let subject = prepared.subject.as_ref()?;
         let preset = self.current_preset()?;
@@ -345,17 +355,30 @@ impl Studio {
             backdrop: &backdrop,
         };
         let (w, h) = scaled_size(preset, edge);
-        let rendered = render(source, look, nudge, (w, h));
+        let rendered = render(source, look, nudge, (w, h), quality);
         let image =
             ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rendered.image.as_raw());
         Some((image, rendered.notes))
     }
 
+    /// Redraws the preview: a draft while the photo is moving, otherwise in full.
     fn refresh_preview(&mut self, ctx: &egui::Context) {
+        let quality = if self.moving {
+            Quality::Draft
+        } else {
+            Quality::Final
+        };
         self.preview_dirty = false;
+        self.preview_is_draft = quality == Quality::Draft;
         let drawn = self.selected_item().and_then(|item| {
             let prepared = item.prepared()?;
-            self.draw(prepared, &prepared.preview, item.nudge, PREVIEW_EDGE)
+            self.draw(
+                prepared,
+                &prepared.preview,
+                item.nudge,
+                PREVIEW_EDGE,
+                quality,
+            )
         });
         match drawn {
             Some((image, notes)) => {
@@ -382,9 +405,15 @@ impl Studio {
             .collect();
         for &index in dirty.iter().take(THUMBS_PER_FRAME) {
             let item = &self.items[index];
-            let drawn = item
-                .prepared()
-                .and_then(|prepared| self.draw(prepared, &prepared.thumb, item.nudge, THUMB_EDGE));
+            let drawn = item.prepared().and_then(|prepared| {
+                self.draw(
+                    prepared,
+                    &prepared.thumb,
+                    item.nudge,
+                    THUMB_EDGE,
+                    Quality::Final,
+                )
+            });
             let item = &mut self.items[index];
             item.thumb_dirty = false;
             match drawn {
@@ -876,10 +905,12 @@ impl eframe::App for Studio {
             .show(ui, |ui| self.photo_list(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_area(ui));
 
-        if self.preview_dirty {
+        // Once the photo stops moving, replace a draft preview with a full one.
+        if self.preview_dirty || (self.preview_is_draft && !self.moving) {
             self.refresh_preview(&ctx);
             ctx.request_repaint();
         }
+        self.moving = false;
         if self.refresh_thumbs(&ctx) {
             ctx.request_repaint();
         }

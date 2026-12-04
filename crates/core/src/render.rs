@@ -1,6 +1,8 @@
 use image::RgbaImage;
 
-use crate::{Backdrop, Mask, Note, Nudge, Photo, Preset, ScaleBy, Subject, compose, frame};
+use crate::{
+    Backdrop, Mask, Note, Nudge, Photo, Preset, Quality, ScaleBy, Subject, compose, frame,
+};
 
 /// A photo ready to draw.
 #[derive(Clone, Copy)]
@@ -29,7 +31,13 @@ pub struct Rendered {
 /// Frames the subject with the preset and draws it at `size`: the preset's own size for
 /// export, or a smaller one of the same shape for previews and thumbnails. Everything
 /// that draws a headshot goes through here, so they all agree.
-pub fn render(source: Source, look: Look, nudge: Nudge, (width, height): (u32, u32)) -> Rendered {
+pub fn render(
+    source: Source,
+    look: Look,
+    nudge: Nudge,
+    (width, height): (u32, u32),
+    quality: Quality,
+) -> Rendered {
     let framing = frame(
         source.subject,
         &look.preset.framing,
@@ -46,6 +54,7 @@ pub fn render(source: Source, look: Look, nudge: Nudge, (width, height): (u32, u
         placement.for_reduced(source.factor),
         (width, height),
         look.preset.circle,
+        quality,
     );
     Rendered { image, notes }
 }

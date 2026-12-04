@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use headshot_core::{
-    Backdrop, Look, Mask, MaskCache, Nudge, Photo, Preset, Reduced, Segmenter, Source, Subject,
-    analyse, load, render,
+    Backdrop, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter, Source,
+    Subject, analyse, load, render,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -170,6 +170,7 @@ fn export(
         Look { preset, backdrop },
         job.nudge,
         (preset.width, preset.height),
+        Quality::Final,
     );
     rendered
         .image

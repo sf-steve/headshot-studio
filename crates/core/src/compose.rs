@@ -1,7 +1,23 @@
 use image::imageops::{self, FilterType};
 use image::{GenericImageView, Rgba, RgbaImage};
 
+use crate::refine::clean_edges;
 use crate::{Backdrop, Mask, Photo, Placement};
+
+/// Width of the neighbourhood used to clean edge colours, as a fraction of the canvas's
+/// long edge (90px on a 1000px canvas, the value from the paper). Relative, so the
+/// preview and the export clean the same way.
+const EDGE_WINDOW: f32 = 0.09;
+
+/// How much care to take over a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    /// Everything, edge cleaning included. For exports, and previews at rest.
+    Final,
+    /// Skips edge cleaning, which is the slow part, so a preview keeps up while the
+    /// person is being dragged or resized.
+    Draft,
+}
 
 /// Draws the person over the backdrop. A pure function: the same inputs always give
 /// the same image, and nothing here touches the model or the disk.
@@ -12,6 +28,7 @@ pub fn compose(
     placement: Placement,
     (width, height): (u32, u32),
     circle: bool,
+    quality: Quality,
 ) -> RgbaImage {
     assert_eq!(
         photo.dimensions(),
@@ -20,7 +37,7 @@ pub fn compose(
     );
     let mut canvas = backdrop.render(width, height);
     if let Some(region) = visible_region(photo.dimensions(), placement, width, height) {
-        paste(&mut canvas, photo, mask, placement, region);
+        paste(&mut canvas, photo, mask, placement, region, quality);
     }
     if circle {
         cut_circle(&mut canvas);
@@ -50,13 +67,20 @@ fn paste(
     mask: &Mask,
     p: Placement,
     (x, y, w, h): (u32, u32, u32, u32),
+    quality: Quality,
 ) {
     // Resize just the visible part, with a proper filter, then copy it into place.
     let out_w = ((w as f32 * p.scale).round() as u32).max(1);
     let out_h = ((h as f32 * p.scale).round() as u32).max(1);
     let filter = FilterType::Triangle;
-    let colour = imageops::resize(&*photo.view(x, y, w, h), out_w, out_h, filter);
+    let mut colour = imageops::resize(&*photo.view(x, y, w, h), out_w, out_h, filter);
     let alpha = imageops::resize(&*mask.view(x, y, w, h), out_w, out_h, filter);
+    if quality == Quality::Final {
+        // Done at output size: far cheaper than at full size, and the same at preview
+        // and export scale.
+        let window = canvas.width().max(canvas.height()) as f32 * EDGE_WINDOW;
+        clean_edges(&mut colour, &alpha, window.round() as u32);
+    }
 
     let left = (p.offset_x + x as f32 * p.scale).round() as i64;
     let top = (p.offset_y + y as f32 * p.scale).round() as i64;
@@ -151,6 +175,7 @@ mod tests {
             placement,
             (150, 120),
             false,
+            Quality::Final,
         );
         assert_eq!(out.dimensions(), (150, 120));
 
@@ -171,6 +196,7 @@ mod tests {
             identity(),
             (200, 200),
             false,
+            Quality::Final,
         );
         assert_eq!(out.get_pixel(5, 5)[3], 0);
         assert_eq!(out.get_pixel(100, 80).0, [RED[0], RED[1], RED[2], 255]);
@@ -186,6 +212,7 @@ mod tests {
             identity(),
             (200, 200),
             true,
+            Quality::Final,
         );
         for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199)] {
             assert_eq!(out.get_pixel(x, y)[3], 0);
@@ -209,6 +236,7 @@ mod tests {
             placement,
             (100, 100),
             false,
+            Quality::Final,
         );
         assert!(out.pixels().all(|p| p.0 == [30, 58, 95, 255]));
     }

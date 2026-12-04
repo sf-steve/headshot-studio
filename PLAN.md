@@ -47,9 +47,10 @@ Fix the code a lint reports rather than silencing it. Tests should assert relati
 The `core` crate owns everything that touches pixels, so the preview, the export and the CLI all come from the same code.
 
 - `load(path) -> photo`: decodes the file and applies the EXIF orientation tag. Phone photos are often stored sideways with a rotation flag, and `image` doesn't apply it automatically.
-- `segment(photo) -> mask`: runs the model once per photo. Pre-processing resizes to the model's input size; post-processing resizes the mask back to the photo's original size and aspect ratio. Masks are cached on disk (`~/Library/Caches/Headshot-Studio/masks`, shared by the app and the CLI), keyed by a hash of the file's path, size and modified time, so a photo is segmented once and a replaced file isn't served a stale mask.
+- `segment(photo) -> mask`: runs the model once per photo. Pre-processing resizes to the model's input size; post-processing resizes the mask back to the photo's original size and aspect ratio. Masks are cached on disk (`~/Library/Caches/Headshot-Studio/masks`, shared by the app and the CLI), keyed by a hash of the model (file name and size) and the photo's path, size and modified time, so a photo is segmented once per model and a replaced file isn't served a stale mask.
 - `compose(photo, mask, preset, framing, size) -> RGBA image`: a pure function, unit-testable without the model.
-- **Preview:** the app keeps a downscaled copy of each photo and its mask (for example 800px on the long edge), made once on load. It runs `compose` on those at preview size on every control change and uploads the result as an egui texture. There's no PNG round trip, so it should be fast enough to update live while dragging.
+- **Preview:** the app keeps a downscaled copy of each photo and its mask (for example 800px on the long edge), made once on load. It runs `compose` on those at preview size on every control change and uploads the result as an egui texture. There's no PNG round trip. While the photo is being moved, the preview is a draft without edge cleaning (about 15ms a frame); on the first frame after it stops, it's redrawn in full (about 55ms).
+- **Edge cleaning:** `compose` re-estimates the colour of half-transparent edge pixels, so hair doesn't carry a halo of the old background (see milestone 5). It runs on the visible part after it has been resized to the canvas, so it costs the same at any photo size and the preview matches the export.
 - **Export:** the same `compose` call on the full-resolution photo and mask at the preset's output size, written as PNG. A "transparent background" option skips the background layer. A circular crop already needs alpha, so this costs almost nothing.
 - **Threading:** inference runs on a background thread so the window stays responsive. Results come back over a channel and the app requests a repaint.
 
@@ -150,11 +151,36 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - `--scale-by` was removed: head height with the width fallback is the only scaling now.
   - The end-to-end UI test now drives a batch: `HEADSHOT_TEST_FOLDER=<folder of 3+ photos> HEADSHOT_TEST_OUT=<dir> cargo test --release -p headshot-studio -- --ignored --nocapture`. It selects a photo, drags it, checks the other photos kept their positions, switches preset, exports all and counts the files.
   - egui's default fonts have no emoji or symbols such as ⚠: they draw as blank boxes, and the test harness fails on them. UI text sticks to plain characters.
-- [ ] **5. Stretch.**
+- [x] **5. Stretch.**
   - GPU execution providers in `ort`: CoreML on macOS, DirectML on Windows. Measure against plain CPU before assuming a win. In milestone 1, CoreML with default settings was much slower than CPU (see above). It may do better with explicit options, such as GPU only rather than the Neural Engine, or a cached compiled model.
   - Compare the portrait-tuned BiRefNet (`scripts/fetch-model.sh portrait`, about 973 MB) against lite for quality and speed.
   - A Windows build, unsigned is fine, either on a Windows machine or via a GitHub Actions matrix.
   - Edge refinement if hair looks rough: mask feathering, or a light decontamination pass to remove the old background's colour fringe. Upscaling the model's mask to full resolution is where soft hair edges will show first.
+
+  **Results (2026-12-04, M3 Pro, macOS 15.7):**
+  - **CoreML is not worth it for BiRefNet; stay on CPU.** CPU takes about 6.5s per 1024x1024 inference with lite. The CoreML options measured:
+    - The MLProgram format, on any compute units, fails to compile one of BiRefNet's convolutions ("Required param 'pad' is missing").
+    - The NeuralNetwork format on CPU and GPU loads in 6.5s, but one inference ran for more than 4.5 minutes without finishing.
+    - The default (all units) was about 35s per photo after a 10-minute load (milestone 1).
+
+    The CPU thread count made no consistent difference (5, 8 or 11 threads against the default), so the default stays. The macOS ONNX Runtime build always includes CoreML, so trying it again only needs `ort`'s `coreml` feature.
+  - **DirectML** couldn't be measured without a Windows machine. The default Windows ONNX Runtime build includes it, so it's a later experiment with `ort`'s `directml` feature.
+  - **Portrait model against lite** (12 test photos):
+    - Speed: about 12.5s per photo against 7s.
+    - Size: 973 MB against 224 MB.
+    - The masks agree on all but 0.3 to 1% of the person's pixels, except the spacesuit (4%) and one photo with a table (2%).
+    - Where they differ, portrait is right every time. Lite dropped an arm behind a shuttle model, kept a dark table, left a red patch of background next to a dog, and punched holes in a helmet.
+    - Hair is about equal; portrait's edges are slightly softer.
+
+    Lite stays the default for now; `HEADSHOT_MODEL=<path>` (or the CLI's `--model`) picks portrait. Since masks are cached, the extra 5s is paid once per photo.
+  - **Edge cleaning:** hair didn't look rough, but light backgrounds left a pale outline around dark hair on dark presets (clearest on curly hair against a white studio wall). `refine.rs` now cleans the colour of half-transparent pixels with blur fusion (Forte and Pitié, "Approximate Fast Foreground Colour Estimation", ICIP 2021). The pale outline is gone and a blue tint on stray hairs from a blue backdrop is reduced. Only edge pixels change (about 1% of the canvas); opaque ones are untouched.
+    - Cost: about 40ms per 1000px picture. Export always cleans. The preview skips cleaning while the photo is moving and redraws in full when it stops (`Quality::Draft` and `Quality::Final`).
+  - **Model lookup:** `default_model_path` now tries, in order, `HEADSHOT_MODEL`, then `models/birefnet-lite.onnx` next to the program, then the repository's `models/`. A copied or Windows build can carry its model with it.
+  - **Fix:** the mask cache now includes the model in its key. Before this, switching models would have reused the other model's masks.
+  - **Windows:** the workspace type-checks and passes clippy for `x86_64-pc-windows-msvc` from this Mac (`rustup target add x86_64-pc-windows-msvc`, then `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`). Linking a Windows program on a Mac needs Microsoft's C runtime and SDK, so `.github/workflows/build.yml` does the real build:
+    - On macOS and Windows it runs fmt, clippy and the tests, builds release, and keeps the programs as a download.
+    - Not yet run, because the repository has no GitHub remote.
+    - The model isn't included: put it in a `models` folder next to the programs.
 
 ## Open questions
 

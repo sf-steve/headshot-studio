@@ -69,15 +69,24 @@ impl OutputNames {
 }
 
 /// Masks saved as PNGs, keyed by the photo's path, size and modified time, so a changed
-/// photo is segmented again but an unchanged one never is.
+/// photo is segmented again but an unchanged one never is. The key also names the model,
+/// so switching models never reuses another model's masks.
 #[derive(Clone, Debug)]
 pub struct MaskCache {
     dir: PathBuf,
+    /// The model's file name and size.
+    model: String,
 }
 
 impl MaskCache {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    /// A cache in `dir` for masks made by the model at `model`.
+    pub fn new(dir: PathBuf, model: &Path) -> Self {
+        let name = model.file_name().map(|n| n.to_string_lossy().into_owned());
+        let size = std::fs::metadata(model).map(|m| m.len()).unwrap_or(0);
+        Self {
+            dir,
+            model: format!("{}:{size}", name.unwrap_or_default()),
+        }
     }
 
     /// `~/Library/Caches/Headshot-Studio/masks` on macOS.
@@ -107,6 +116,7 @@ impl MaskCache {
     fn file_for(&self, photo: &Path) -> Option<PathBuf> {
         let meta = std::fs::metadata(photo).ok()?;
         let mut hasher = DefaultHasher::new();
+        self.model.hash(&mut hasher);
         std::fs::canonicalize(photo).ok()?.hash(&mut hasher);
         meta.len().hash(&mut hasher);
         meta.modified().ok()?.hash(&mut hasher);
@@ -159,7 +169,9 @@ mod tests {
         let dir = temp_dir("cache");
         let photo = dir.join("p.jpg");
         std::fs::write(&photo, b"first version").unwrap();
-        let cache = MaskCache::new(dir.join("masks"));
+        let model = dir.join("model.onnx");
+        std::fs::write(&model, b"weights").unwrap();
+        let cache = MaskCache::new(dir.join("masks"), &model);
         let mask = Mask::from_fn(4, 3, |x, _| image::Luma([x as u8 * 60]));
 
         assert!(cache.get(&photo).is_none());
@@ -170,6 +182,34 @@ mod tests {
         assert!(
             cache.get(&photo).is_none(),
             "a changed photo must not reuse its old mask"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn another_model_never_gets_these_masks() {
+        let dir = temp_dir("models");
+        let photo = dir.join("p.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        let (lite, portrait) = (dir.join("lite.onnx"), dir.join("portrait.onnx"));
+        std::fs::write(&lite, b"small").unwrap();
+        std::fs::write(&portrait, b"much larger").unwrap();
+        let mask = Mask::from_fn(2, 2, |_, _| image::Luma([200]));
+
+        MaskCache::new(dir.join("masks"), &lite)
+            .put(&photo, &mask)
+            .unwrap();
+        assert!(
+            MaskCache::new(dir.join("masks"), &lite)
+                .get(&photo)
+                .is_some(),
+            "the same model gets its mask back"
+        );
+        assert!(
+            MaskCache::new(dir.join("masks"), &portrait)
+                .get(&photo)
+                .is_none(),
+            "a different model must segment the photo itself"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

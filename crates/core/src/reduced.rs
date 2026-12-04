@@ -50,7 +50,9 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Backdrop, Color, FramingTargets, Nudge, ScaleBy, analyse, compose, frame};
+    use crate::{
+        Backdrop, Color, FramingTargets, Nudge, Quality, ScaleBy, analyse, compose, frame,
+    };
 
     /// A head-and-shoulders silhouette on a 1200x1500 photo, the person painted orange.
     fn person() -> (Photo, Mask) {
@@ -88,7 +90,15 @@ mod tests {
         )
         .nudged(nudge, size, size);
 
-        let full = compose(&photo, &mask, &backdrop, placement, (size, size), true);
+        let full = compose(
+            &photo,
+            &mask,
+            &backdrop,
+            placement,
+            (size, size),
+            true,
+            Quality::Final,
+        );
         let reduced = Reduced::new(&photo, &mask, 500);
         assert!(reduced.factor < 0.5);
         let preview = compose(
@@ -98,6 +108,7 @@ mod tests {
             placement.for_reduced(reduced.factor),
             (size, size),
             true,
+            Quality::Final,
         );
 
         // Same layout: the average difference per channel is tiny.

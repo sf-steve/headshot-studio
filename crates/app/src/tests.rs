@@ -134,7 +134,7 @@ fn drive_a_batch_session_end_to_end() {
                 &cc.egui_ctx,
                 default_model_path(),
                 Some(presets.clone()),
-                Some(MaskCache::new(cache.clone())),
+                Some(MaskCache::new(cache.clone(), &default_model_path())),
             )
         });
     wait_until(&mut harness, "the model", Duration::from_secs(60), |s| {
@@ -168,8 +168,14 @@ fn drive_a_batch_session_end_to_end() {
         harness.hover_at(PREVIEW_CENTRE + vec2(0.0, i as f32 * 6.0));
         harness.step();
     }
+    // While dragging, the preview is a quick draft without edge cleaning.
+    assert!(harness.state().preview_is_draft);
     harness.drop_at(PREVIEW_CENTRE + vec2(0.0, 60.0));
     harness.run_steps(3);
+    assert!(
+        !harness.state().preview_is_draft,
+        "the preview should be redrawn in full once the drag ends"
+    );
     let nudges: Vec<Nudge> = harness.state().items.iter().map(|i| i.nudge).collect();
     assert!(nudges[1].y > 0.03, "drag didn't move the selected photo");
     assert!(

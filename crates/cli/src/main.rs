@@ -4,8 +4,8 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use headshot_core::{
-    Backdrop, Look, Mask, MaskCache, Nudge, OutputNames, Photo, PresetLibrary, Segmenter, Source,
-    analyse, cutout, default_model_path, load, photos_in, render,
+    Backdrop, Look, Mask, MaskCache, Nudge, OutputNames, Photo, PresetLibrary, Quality, Segmenter,
+    Source, analyse, cutout, default_model_path, load, photos_in, render,
 };
 
 #[derive(Parser)]
@@ -189,13 +189,14 @@ struct Masks {
 
 impl Masks {
     fn new(engine: &Engine) -> Self {
+        let model_path = engine.model.clone().unwrap_or_else(default_model_path);
         Self {
             cache: engine
                 .mask_cache
                 .clone()
                 .or_else(MaskCache::default_dir)
-                .map(MaskCache::new),
-            model_path: engine.model.clone().unwrap_or_else(default_model_path),
+                .map(|dir| MaskCache::new(dir, &model_path)),
+            model_path,
             segmenter: None,
         }
     }
@@ -298,7 +299,13 @@ fn run_framed(
             factor: 1.0,
             subject: &subject,
         };
-        let rendered = render(source, look, nudge, (preset.width, preset.height));
+        let rendered = render(
+            source,
+            look,
+            nudge,
+            (preset.width, preset.height),
+            Quality::Final,
+        );
         if let Err(error) = save(&rendered.image, target) {
             eprintln!("{}: {}", input.display(), describe(&error));
             failed.push(input);

@@ -1,0 +1,45 @@
+# Checks, tests and builds Headshot Studio on macOS and Windows. Each run keeps the
+# programs as a downloadable artifact. The model isn't included (it's 224 MB): put
+# birefnet-lite.onnx in a `models` folder next to the programs (see scripts/fetch-model.sh
+# for the download address).
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The end-to-end UI test needs the model and photos, so it stays ignored here.
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+
+      - name: Collect the programs
+        shell: bash
+        run: |
+          mkdir dist
+          exe="${{ runner.os == 'Windows' && '.exe' || '' }}"
+          cp "target/release/headshot-studio$exe" "target/release/headshot$exe" dist/
+          # ONNX Runtime's libraries, if the build linked them dynamically.
+          cp target/release/*.dll target/release/*.dylib dist/ 2>/dev/null || true
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headshot-studio-${{ runner.os }}
+          path: dist/

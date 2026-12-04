@@ -11,13 +11,14 @@ mod framing;
 mod load;
 mod preset;
 mod reduced;
+mod refine;
 mod render;
 mod segment;
 
 pub use backdrop::Backdrop;
 pub use batch::{MaskCache, OutputNames, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
 pub use color::Color;
-pub use compose::compose;
+pub use compose::{Quality, compose};
 pub use cutout::cutout;
 pub use error::{Error, Result};
 pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};

@@ -6,10 +6,11 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 
 ## Layout
 
-- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs), `render` (frame + nudge + compose in one call, used by the app and the CLI), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
+- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
-- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [lite|portrait]`.
+- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [lite|portrait]`. Lite is the default; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
+- `.github/workflows/build.yml`: checks, tests and builds on macOS and Windows. Not yet run, because there's no GitHub remote.
 
 ## Toolchain
 
@@ -29,6 +30,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+- For changes that touch files, paths, windows or the model setup, also check the Windows build compiles: `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` (the target is installed with `rustup target add x86_64-pc-windows-msvc`).
 - Fix what a lint reports; don't silence it with `allow`.
 - Tests assert relationships ("the head is inside the frame", "the mask is brighter on the right"), not exact pixel values.
 - Never delete, weaken or `#[ignore]` a test to make a check pass.
@@ -62,5 +64,6 @@ BiRefNet via ONNX Runtime (`ort` 2.0 release candidate; its API moves between RC
 
 - Input `[1, 3, 1024, 1024]`: bilinear resize to 1024x1024 (aspect ratio is squashed), scale to 0..1, then ImageNet mean/std.
 - Output `[1, 1, 1024, 1024]` logits: apply a sigmoid, then resize back to the photo's own size.
-- `Segmenter` sets `AutoDevicePolicy::PreferCPU` on purpose. `ort`'s default turns on CoreML on macOS, which made loading take about 10 minutes and each photo about 35s. Don't remove it without measuring.
+- `Segmenter` sets `AutoDevicePolicy::PreferCPU` on purpose. `ort`'s default turns on CoreML on macOS, which made loading take about 10 minutes and each photo about 35s. Milestone 5 measured CoreML's other options too (PLAN.md); none beat the CPU. Don't change it without measuring.
+- The mask cache key includes the model, so masks from different models never mix.
 - Run anything that does inference with `--release`, or at least give long runs a timeout. A first run that's slow is a bug to investigate, not something to wait out.

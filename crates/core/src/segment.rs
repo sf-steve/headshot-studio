@@ -14,9 +14,37 @@ const MODEL_SIZE: u32 = 1024;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// Where `scripts/fetch-model.sh` puts the default (lite) model.
+/// The model to use when none is given. The first of these that exists:
+///
+/// 1. the file named by the `HEADSHOT_MODEL` environment variable (to try the portrait
+///    model in the app, say);
+/// 2. `models/birefnet-lite.onnx` next to the program, for a copy of the app that has
+///    been moved out of this repository, such as a Windows build;
+/// 3. the repository's own `models/birefnet-lite.onnx`, where `scripts/fetch-model.sh`
+///    puts it.
+///
+/// If none exists, the repository path, so the error says where to fetch the model to.
 pub fn default_model_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/birefnet-lite.onnx")
+    let from_env = std::env::var_os("HEADSHOT_MODEL").map(PathBuf::from);
+    let beside_program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("models").join(MODEL_FILE)));
+    let in_repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .join(MODEL_FILE);
+    first_existing(
+        [from_env, beside_program].into_iter().flatten(),
+        in_repository,
+    )
+}
+
+const MODEL_FILE: &str = "birefnet-lite.onnx";
+
+fn first_existing(candidates: impl IntoIterator<Item = PathBuf>, fallback: PathBuf) -> PathBuf {
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .unwrap_or(fallback)
 }
 
 /// Runs the background-removal model. Loading it is slow, so make one and reuse it.
@@ -96,6 +124,27 @@ fn to_mask(logits: ArrayView2<f32>, width: u32, height: u32) -> Mask {
 mod tests {
     use super::*;
     use ndarray::Array2;
+
+    #[test]
+    fn model_is_the_first_candidate_that_exists() {
+        let dir = std::env::temp_dir().join(format!("headshot-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (missing, present, fallback) = (
+            dir.join("missing.onnx"),
+            dir.join("present.onnx"),
+            dir.join("fallback.onnx"),
+        );
+        std::fs::write(&present, b"weights").unwrap();
+
+        assert_eq!(
+            first_existing([missing.clone(), present.clone()], fallback.clone()),
+            present
+        );
+        assert_eq!(first_existing([missing], fallback.clone()), fallback);
+        // A folder with the model's name isn't a model.
+        assert_eq!(first_existing([dir.clone()], fallback.clone()), fallback);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn input_tensor_is_square_and_normalised_per_channel() {
