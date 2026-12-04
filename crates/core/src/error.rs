@@ -8,6 +8,12 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    #[error("could not write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
     #[error("could not decode {path}: {source}")]
     Decode {
         path: PathBuf,
@@ -22,6 +28,12 @@ pub enum Error {
 
     #[error("presets file {path} is invalid: {source}")]
     Presets {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+
+    #[error("settings file {path} is invalid: {source}")]
+    Settings {
         path: PathBuf,
         source: serde_json::Error,
     },

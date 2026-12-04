@@ -94,8 +94,7 @@ impl PresetLibrary {
     /// `presets.json` in the app's config directory
     /// (`~/Library/Application Support/Headshot-Studio` on macOS).
     pub fn default_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "Headshot Studio")
-            .map(|dirs| dirs.config_dir().join("presets.json"))
+        config_dir().map(|dir| dir.join("presets.json"))
     }
 
     /// Loads the file, first writing placeholder presets if it doesn't exist yet.
@@ -144,15 +143,7 @@ impl PresetLibrary {
             path: self.path.clone(),
             source,
         })?;
-        let temporary = self.path.with_extension("json.saving");
-        std::fs::write(&temporary, json + "\n").map_err(|source| Error::Io {
-            path: temporary.clone(),
-            source,
-        })?;
-        std::fs::rename(&temporary, &self.path).map_err(|source| Error::Io {
-            path: self.path.clone(),
-            source,
-        })
+        write_safely(&self.path, (json + "\n").as_bytes())
     }
 
     /// Why `name` can't be used for the preset at `index`, if it can't. Names are
@@ -194,20 +185,42 @@ impl PresetLibrary {
             source: e,
         })?;
         let folder = self.base_dir().join(BACKGROUNDS);
-        std::fs::create_dir_all(&folder).map_err(|source| Error::Io {
+        std::fs::create_dir_all(&folder).map_err(|source| Error::Write {
             path: folder.clone(),
             source,
         })?;
         let name = free_file_name(&folder, source, &bytes);
         let target = folder.join(&name);
         if !target.exists() {
-            std::fs::write(&target, &bytes).map_err(|source| Error::Io {
+            std::fs::write(&target, &bytes).map_err(|source| Error::Write {
                 path: target.clone(),
                 source,
             })?;
         }
         Ok(Path::new(BACKGROUNDS).join(name))
     }
+}
+
+/// Writes a file beside `path` first and then moves it into place, so a crash part-way
+/// can't leave a half-written file.
+pub(crate) fn write_safely(path: &Path, contents: &[u8]) -> Result<()> {
+    let write_err = |path: &Path| {
+        let path = path.to_owned();
+        move |source| Error::Write { path, source }
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(write_err(dir))?;
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".saving");
+    let temporary = PathBuf::from(temporary);
+    std::fs::write(&temporary, contents).map_err(write_err(&temporary))?;
+    std::fs::rename(&temporary, path).map_err(write_err(path))
+}
+
+/// The app's config folder (`~/Library/Application Support/Headshot-Studio` on macOS).
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "Headshot Studio").map(|d| d.config_dir().to_owned())
 }
 
 /// Folder beside the presets file that holds background images.
@@ -285,7 +298,7 @@ fn seed(path: &Path) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let io_err = |path: &Path| {
         let path = path.to_owned();
-        move |source| Error::Io { path, source }
+        move |source| Error::Write { path, source }
     };
 
     let patterns = dir.join("patterns");

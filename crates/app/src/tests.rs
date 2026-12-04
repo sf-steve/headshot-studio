@@ -46,6 +46,7 @@ fn studio_without_model(dir: &Path) -> Harness<'static, Studio> {
                 &cc.egui_ctx,
                 dir.join("no-model.onnx"),
                 Some(dir.join("presets.json")),
+                Some(dir.join("settings.json")),
                 None,
                 Duration::from_secs(60),
             )
@@ -312,6 +313,75 @@ fn an_image_background_is_copied_beside_the_presets_and_drawn() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn export_options_are_remembered_between_runs() {
+    let dir = temp_dir("export-options");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    harness.get_by_label("PNG, this preset");
+
+    click(&mut harness, "Export options…");
+    click(&mut harness, "JPEG");
+    click(&mut harness, "Sunrise");
+    click(&mut harness, "A folder for each preset");
+    retype(&mut harness, "Extra sizes", "2000, 400");
+    retype(&mut harness, "File names", "{photo} {preset} {size}");
+    click(&mut harness, "Done");
+    assert!(!harness.state().options_open);
+    harness.get_by_label("JPEG at quality 90, 2 presets, 3 sizes, a folder per preset");
+    let chosen = harness.state().settings.clone();
+    assert_eq!(chosen.format, Format::Jpeg);
+    assert_eq!(chosen.extra_sizes, [2000, 400]);
+    assert_eq!(chosen.also_presets, ["Sunrise"]);
+    drop(harness);
+
+    // A new session starts with the same choices.
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    assert_eq!(harness.state().settings, chosen);
+    assert_eq!(harness.state().sizes_text, "2000, 400");
+    harness.get_by_label("JPEG at quality 90, 2 presets, 3 sizes, a folder per preset");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bad_sizes_or_file_names_stop_export_and_say_why() {
+    let dir = temp_dir("export-problems");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    click(&mut harness, "Export options…");
+    assert!(harness.state().can_export());
+
+    retype(&mut harness, "Extra sizes", "2000, big");
+    harness.get_by_label("'big' isn't a whole number of pixels.");
+    assert!(!harness.state().can_export());
+    retype(&mut harness, "Extra sizes", "2000");
+    assert!(harness.state().can_export());
+
+    retype(&mut harness, "File names", "{preset}-{date}");
+    harness.get_by_label_contains("File names need {photo}");
+    assert!(!harness.state().can_export());
+    retype(&mut harness, "File names", "{photo}-{date}");
+    harness.get_by_label_contains("{date} isn't something a file name can use");
+    retype(&mut harness, "File names", "{photo}");
+    assert!(harness.state().can_export());
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unreadable_settings_fall_back_to_the_defaults_and_say_so() {
+    let dir = temp_dir("bad-settings");
+    std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    assert_eq!(harness.state().settings, ExportSettings::default());
+    harness.get_by_label_contains("The export settings couldn't be read");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Drives a batch session with the real model and writes screenshots. Needs the model
 /// file and a folder of headshots, so it only runs when asked:
 ///
@@ -343,6 +413,7 @@ fn drive_a_batch_session_end_to_end() {
                 &cc.egui_ctx,
                 default_model_path(),
                 Some(presets.clone()),
+                Some(scratch.join("settings.json")),
                 Some(MaskCache::new(cache.clone(), &default_model_path())),
                 // Short, so the session can check the model is unloaded when idle.
                 Duration::from_secs(2),
@@ -433,8 +504,41 @@ fn drive_a_batch_session_end_to_end() {
     );
     let files = std::fs::read_dir(&exported).unwrap().count();
     assert_eq!(files, exportable);
-    harness.get_by_label_contains(&format!("Saved {exportable} PNGs"));
+    harness.get_by_label_contains(&format!("Saved {exportable} images"));
     shot(&mut harness, "3-exported");
+
+    // Again as JPEG, with a second preset and an extra size, a folder per preset.
+    click(&mut harness, "Export options…");
+    click(&mut harness, "JPEG");
+    click(&mut harness, "Navy circle");
+    click(&mut harness, "A folder for each preset");
+    retype(&mut harness, "Extra sizes", "300");
+    shot(&mut harness, "3b-export-options");
+    click(&mut harness, "Done");
+    let options = out.join("exported-options");
+    let _ = std::fs::remove_dir_all(&options);
+    harness.state_mut().export_all_to(&options);
+    wait_until(
+        &mut harness,
+        "the second export",
+        Duration::from_secs(10 * count as u64),
+        |s| matches!(s.export, ExportState::Finished { .. }),
+    );
+    shot(&mut harness, "3c-exported-options");
+    let mut files = Vec::new();
+    for folder in ["Dots", "Navy circle"] {
+        for entry in std::fs::read_dir(options.join(folder)).unwrap() {
+            files.push(entry.unwrap().path());
+        }
+    }
+    assert_eq!(files.len(), exportable * 2 * 2, "{files:?}");
+    assert!(files.iter().all(|f| f.extension().unwrap() == "jpg"));
+    let small: Vec<_> = files
+        .iter()
+        .filter(|f| f.to_string_lossy().ends_with("-300x300.jpg"))
+        .collect();
+    assert_eq!(small.len(), exportable * 2);
+    assert_eq!(image::image_dimensions(small[0]).unwrap(), (300, 300));
 
     // Edit the preset: the preview follows at once. Then put it back.
     click(&mut harness, "Edit");

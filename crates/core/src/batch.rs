@@ -1,7 +1,6 @@
-//! Helpers for working through many photos: finding them, naming the outputs, and
-//! keeping masks on disk so a photo is only ever segmented once.
+//! Helpers for working through many photos: finding them, and keeping masks on disk so
+//! a photo is only ever segmented once.
 
-use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -43,29 +42,6 @@ pub fn slug(name: &str) -> String {
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join("-")
-}
-
-/// Hands out `<photo>-<preset>.png` names, adding `-2`, `-3`… when two photos would
-/// otherwise share a name (say `ana.jpg` and `ana.png`).
-#[derive(Debug, Default)]
-pub struct OutputNames {
-    used: HashSet<String>,
-}
-
-impl OutputNames {
-    pub fn next(&mut self, photo: &Path, preset_name: &str) -> String {
-        let stem = photo
-            .file_stem()
-            .map_or_else(|| "headshot".into(), |s| s.to_string_lossy().into_owned());
-        let base = format!("{stem}-{}", slug(preset_name));
-        let mut name = format!("{base}.png");
-        let mut n = 2;
-        while !self.used.insert(name.to_lowercase()) {
-            name = format!("{base}-{n}.png");
-            n += 1;
-        }
-        name
-    }
 }
 
 /// Masks saved as PNGs, keyed by the photo's path, size and modified time, so a changed
@@ -151,17 +127,6 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.png", "b.JPG", "c.jpeg"]);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn output_names_never_collide() {
-        let mut names = OutputNames::default();
-        let a = names.next(Path::new("/x/ana.jpg"), "Navy circle");
-        let b = names.next(Path::new("/y/ana.png"), "Navy circle");
-        let c = names.next(Path::new("/z/Ana.jpg"), "Navy circle");
-        assert_eq!(a, "ana-navy-circle.png");
-        assert_ne!(a, b);
-        assert_ne!(b.to_lowercase(), c.to_lowercase());
     }
 
     #[test]

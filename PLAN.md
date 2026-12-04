@@ -210,7 +210,7 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - Core: `PresetLibrary::save`, `name_problem`, `unused_name` and `import_background`. The last refuses files that aren't images, reuses an identical file, and names a different file with the same name `brand-2.png`.
   - Five new UI tests drive the editor through its labels: cancel, save to disk, new and duplicate with a name clash, delete, and image backgrounds. The end-to-end session now also edits the preset with the real model and screenshots it with a gradient and with an image.
   - Not done: images left behind when an edit is cancelled, or by a deleted preset, stay in `backgrounds`. They're small, and removing files a colleague's shared preset might use felt riskier than keeping them.
-- [ ] **7. Export options.** Remembered between runs in `settings.json` beside `presets.json`:
+- [x] **7. Export options.** Remembered between runs in `settings.json` beside `presets.json`:
   - Format: PNG, or JPEG with a quality slider (default 90). JPEG has no transparency, so circle crops and transparent exports are filled with a chosen colour (white by default).
   - Several presets at once: tick the presets to export with, defaulting to the one on screen. Each photo keeps its own position in every preset, since positions are relative to the canvas.
   - Extra sizes: besides the preset's own size, any number of extra sizes given as a long edge in pixels (such as 2000 for print or 200 for an avatar). Each is rendered at that size, not scaled down from another export.
@@ -220,6 +220,20 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - working out the list of files a batch will write, as a pure function
     - JPEG encoding with the fill
   - The CLI gets matching `--format`, `--quality`, `--size`, `--name` and repeatable `--preset` options, so real exports can be checked from the command line.
+
+  **Results (2026-12-04):**
+  - The options live in an "Export options…" window, so the left panel stays short. Under the export buttons, one line says what an export will write, such as "JPEG at quality 90, 2 presets, 2 sizes, a folder per preset".
+  - The window shows an example file name for the selected photo. A size that isn't a number, a size out of range (16 to 10,000), a pattern without `{photo}`, or an unknown part such as `{date}` shows the reason and greys out the export buttons.
+  - Settings are saved to `settings.json` when the mouse is let go, not on every step of a slider. A file that can't be read falls back to the defaults and says so. Settings written before a field existed still load.
+  - Presets ticked under "Also export with" are kept by name. One renamed or deleted since is skipped.
+  - The worker loads each photo and its mask once, then renders every preset and size from them. The message counts images: "Saved 16 images to …".
+  - Core: `ExportSettings`, `plan_outputs` (every file a batch writes, never two with the same name, ignoring case), `ExportNames`, `save_image` and `flatten`. `OutputNames` is gone. Characters Windows or macOS refuse in file names are replaced with `-`.
+  - CLI: `--preset` can be repeated, plus `--format png|jpeg` (defaults to the `-o` file's extension), `--quality`, `--fill`, repeatable `--size`, `--name` and `--folder-per-preset`. `-o` refuses a request that would make more than one file.
+  - Checked by eye: 4 photos with Navy and Navy circle, at their own size and 400px, as JPEG. The circles get white corners, and the small copies are framed exactly like the full-size ones.
+  - Tests:
+    - Eight core tests cover naming, clashes, sizes, patterns, the settings file, and JPEG and PNG encoding.
+    - Three new UI tests cover settings kept across a restart, problems blocking export, and unreadable settings.
+    - The end-to-end session now also exports JPEGs with two presets, a 300px copy and a folder per preset, and counts the files.
 - [ ] **8. Sharing presets.**
   - "Export presets…" writes one `.zip` holding `presets.json` and the background images it uses.
   - "Import presets…" adds a colleague's zip. A preset with the same name as one already there replaces it, after a confirmation that lists which ones. Its images are copied into `backgrounds`, renamed if they'd clash.

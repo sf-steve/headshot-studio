@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Backdrop, Device, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter,
-    Source, Subject, analyse, load, render,
+    Backdrop, Device, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality,
+    Reduced, Segmenter, Source, Subject, analyse, load, render, save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -23,15 +23,24 @@ pub enum Request {
 }
 
 pub struct ExportBatch {
-    pub preset: Preset,
-    pub backdrop: Backdrop,
+    /// The presets to draw with, each with its background loaded.
+    pub looks: Vec<(Preset, Backdrop)>,
+    pub settings: ExportSettings,
     pub jobs: Vec<ExportJob>,
 }
 
+/// One photo and every file to make from it.
 pub struct ExportJob {
     pub photo: PathBuf,
-    pub target: PathBuf,
     pub nudge: Nudge,
+    pub outputs: Vec<ExportOutput>,
+}
+
+pub struct ExportOutput {
+    /// Index into the batch's `looks`.
+    pub look: usize,
+    pub size: (u32, u32),
+    pub target: PathBuf,
 }
 
 pub enum Reply {
@@ -115,8 +124,8 @@ pub fn spawn(
                     let total = batch.jobs.len();
                     let (mut written, mut failed) = (Vec::new(), Vec::new());
                     for (done, job) in batch.jobs.iter().enumerate() {
-                        match export(job, &batch.preset, &batch.backdrop, &mut masks) {
-                            Ok(()) => written.push(job.target.clone()),
+                        match export(job, &batch, &mut masks) {
+                            Ok(files) => written.extend(files),
                             Err(error) => failed.push((job.photo.clone(), error)),
                         }
                         send(Reply::ExportProgress {
@@ -215,12 +224,9 @@ fn prepare(path: &Path, masks: &mut Masks) -> Result<Prepared, String> {
     })
 }
 
-fn export(
-    job: &ExportJob,
-    preset: &Preset,
-    backdrop: &Backdrop,
-    masks: &mut Masks,
-) -> Result<(), String> {
+/// Draws every file for one photo, loading the photo and its mask only once. Stops at
+/// the first file that can't be written.
+fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec<PathBuf>, String> {
     let photo = load(&job.photo).map_err(|e| e.to_string())?;
     let mask = masks.get(&job.photo, &photo)?;
     let subject = analyse(&mask).ok_or("no person found")?;
@@ -230,15 +236,21 @@ fn export(
         factor: 1.0,
         subject: &subject,
     };
-    let rendered = render(
-        source,
-        Look { preset, backdrop },
-        job.nudge,
-        (preset.width, preset.height),
-        Quality::Final,
-    );
-    rendered
-        .image
-        .save(&job.target)
-        .map_err(|e| format!("could not write {}: {e}", job.target.display()))
+    let mut written = Vec::new();
+    for output in &job.outputs {
+        let (preset, backdrop) = batch
+            .looks
+            .get(output.look)
+            .ok_or("the export asked for a preset it doesn't have")?;
+        let rendered = render(
+            source,
+            Look { preset, backdrop },
+            job.nudge,
+            output.size,
+            Quality::Final,
+        );
+        save_image(&rendered.image, &output.target, &batch.settings).map_err(|e| e.to_string())?;
+        written.push(output.target.clone());
+    }
+    Ok(written)
 }

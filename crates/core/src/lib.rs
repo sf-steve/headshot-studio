@@ -7,6 +7,7 @@ mod color;
 mod compose;
 mod cutout;
 mod error;
+mod export;
 mod framing;
 mod load;
 mod preset;
@@ -16,11 +17,15 @@ mod render;
 mod segment;
 
 pub use backdrop::Backdrop;
-pub use batch::{MaskCache, OutputNames, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
+pub use batch::{MaskCache, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
 pub use color::Color;
 pub use compose::{Quality, compose};
 pub use cutout::cutout;
 pub use error::{Error, Result};
+pub use export::{
+    DEFAULT_NAME_PATTERN, ExportNames, ExportSettings, Format, MAX_SIZE, MIN_SIZE, NAME_PARTS,
+    Output, flatten, plan_outputs, save_image,
+};
 pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
 pub use load::load;
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};

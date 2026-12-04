@@ -11,11 +11,11 @@ use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
 };
 use headshot_core::{
-    Backdrop, Background, Color, Device, FramingTargets, Look, MaskCache, Note, Nudge, OutputNames,
-    PHOTO_EXTENSIONS, PatternFit, Preset, PresetLibrary, Quality, Reduced, Source,
-    default_model_path, is_photo, photos_in, render, scaled_size,
+    Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, MaskCache,
+    NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, Preset, PresetLibrary, Quality, Reduced,
+    Source, default_model_path, is_photo, photos_in, plan_outputs, render, scaled_size,
 };
-use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
+use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
 /// Long edge of the rendered preview, in pixels.
 const PREVIEW_EDGE: u32 = 800;
@@ -47,6 +47,7 @@ fn main() -> eframe::Result {
                 &cc.egui_ctx,
                 model,
                 PresetLibrary::default_path(),
+                ExportSettings::default_path(),
                 masks,
                 UNLOAD_MODEL_AFTER,
             )))
@@ -151,6 +152,18 @@ struct Studio {
     notes: Vec<Note>,
 
     export: ExportState,
+    /// Where the running or last export was written, for its message.
+    export_folder: Option<PathBuf>,
+    settings: ExportSettings,
+    settings_path: Option<PathBuf>,
+    /// The settings changed and should be saved once the mouse is let go.
+    settings_dirty: bool,
+    settings_error: Option<String>,
+    /// The extra sizes as typed, kept while they don't yet make sense.
+    sizes_text: String,
+    sizes_error: Option<String>,
+    /// The export options window is showing.
+    options_open: bool,
 }
 
 impl Studio {
@@ -158,10 +171,22 @@ impl Studio {
         ctx: &egui::Context,
         model_path: PathBuf,
         presets_path: Option<PathBuf>,
+        settings_path: Option<PathBuf>,
         mask_cache: Option<MaskCache>,
         unload_after: Duration,
     ) -> Self {
         let (worker, replies) = worker::spawn(ctx.clone(), model_path, mask_cache, unload_after);
+        let (settings, settings_error) = match settings_path.as_deref().map(ExportSettings::load) {
+            Some(Err(error)) => (
+                ExportSettings::default(),
+                Some(format!(
+                    "The export settings couldn't be read, so the defaults are used: {error}"
+                )),
+            ),
+            Some(Ok(settings)) => (settings, None),
+            None => (ExportSettings::default(), None),
+        };
+        let sizes_text = sizes_text(&settings.extra_sizes);
         let mut studio = Self {
             worker,
             replies,
@@ -182,6 +207,14 @@ impl Studio {
             preview_is_draft: false,
             notes: Vec::new(),
             export: ExportState::Idle,
+            export_folder: None,
+            settings,
+            settings_path,
+            settings_dirty: false,
+            settings_error,
+            sizes_text,
+            sizes_error: None,
+            options_open: false,
         };
         studio.reload_presets();
         studio
@@ -510,16 +543,13 @@ impl Studio {
                     self.export = ExportState::Running { done, total };
                 }
                 Reply::ExportFinished { written, failed } => {
-                    let message = match written.as_slice() {
-                        [] => "Nothing was saved.".to_string(),
-                        [one] => format!("Saved {}", file_name(one)),
-                        many => format!(
-                            "Saved {} PNGs to {}",
-                            many.len(),
-                            many[0]
-                                .parent()
-                                .map_or_else(String::new, |d| d.display().to_string())
-                        ),
+                    let message = match (written.as_slice(), &self.export_folder) {
+                        ([], _) => "Nothing was saved.".to_string(),
+                        ([one], _) => format!("Saved {}", file_name(one)),
+                        (many, Some(folder)) => {
+                            format!("Saved {} images to {}", many.len(), folder.display())
+                        }
+                        (many, None) => format!("Saved {} images.", many.len()),
                     };
                     let failed = failed
                         .into_iter()
@@ -643,26 +673,105 @@ impl Studio {
     fn can_export(&self) -> bool {
         self.active_backdrop().is_some()
             && self.current_preset().is_some()
+            && self.settings.name_problem().is_none()
+            && self.sizes_error.is_none()
             && !matches!(self.export, ExportState::Running { .. })
     }
 
-    /// Saves the selected photo after asking where.
+    /// The presets an export uses: the one on screen, then any others ticked, each with
+    /// its background loaded. An error names the preset whose background won't load.
+    fn export_looks(&self) -> Result<Vec<(Preset, Backdrop)>, String> {
+        let (Some(library), Some(current), Some(backdrop)) =
+            (&self.library, self.current_preset(), self.active_backdrop())
+        else {
+            return Err("there's no preset to export with".into());
+        };
+        let mut looks = vec![(current.clone(), backdrop)];
+        for name in &self.settings.also_presets {
+            let Some(preset) = library.find(name) else {
+                continue; // renamed or deleted since it was ticked
+            };
+            if looks.iter().any(|(p, _)| p.name == preset.name) {
+                continue;
+            }
+            let backdrop = if self.transparent {
+                Backdrop::Transparent
+            } else {
+                Backdrop::from_background(&preset.background, library.base_dir())
+                    .map_err(|e| format!("the background of {}: {e}", preset.name))?
+            };
+            looks.push((preset.clone(), backdrop));
+        }
+        Ok(looks)
+    }
+
+    /// The jobs for `items`, writing into `folder`.
+    fn export_jobs(
+        &self,
+        looks: &[(Preset, Backdrop)],
+        items: &[&Item],
+        folder: &Path,
+    ) -> Vec<ExportJob> {
+        let presets: Vec<&Preset> = looks.iter().map(|(p, _)| p).collect();
+        let photos: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+        let plan = plan_outputs(&photos, &presets, &self.settings);
+        items
+            .iter()
+            .zip(plan)
+            .map(|(item, outputs)| ExportJob {
+                photo: item.path.clone(),
+                nudge: item.nudge,
+                outputs: outputs
+                    .into_iter()
+                    .map(|output| ExportOutput {
+                        look: output.preset,
+                        size: output.size,
+                        target: folder.join(output.path),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Saves the selected photo: asks for a file name when it makes one file, or for a
+    /// folder when it makes several (more presets or sizes).
     fn export_selected(&mut self) {
-        let (Some(item), Some(preset)) = (self.selected_item(), self.current_preset()) else {
+        let looks = match self.export_looks() {
+            Ok(looks) => looks,
+            Err(error) => return self.export_failed(error),
+        };
+        let Some(item) = self.selected_item() else {
             return;
         };
-        let suggested = OutputNames::default().next(&item.path, &preset.name);
-        if let Some(target) = rfd::FileDialog::new()
-            .set_file_name(suggested)
-            .add_filter("PNG image", &["png"])
-            .save_file()
-        {
-            let job = ExportJob {
-                photo: item.path.clone(),
-                target,
-                nudge: item.nudge,
+        let Some(job) = self
+            .export_jobs(&looks, &[item], Path::new(""))
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        if let [only] = job.outputs.as_slice() {
+            let format = self.settings.format;
+            let Some(target) = rfd::FileDialog::new()
+                .set_file_name(only.target.to_string_lossy())
+                .add_filter(format.describe(), &[format.extension()])
+                .save_file()
+            else {
+                return;
             };
-            self.start_export(vec![job]);
+            let folder = target.parent().map(Path::to_owned);
+            let job = ExportJob {
+                outputs: vec![ExportOutput {
+                    look: only.look,
+                    size: only.size,
+                    target,
+                }],
+                ..job
+            };
+            self.start_export(looks, vec![job], folder);
+        } else if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            let jobs = self.export_jobs(&looks, &[item], &folder);
+            self.start_export(looks, jobs, Some(folder));
         }
     }
 
@@ -674,36 +783,47 @@ impl Studio {
     }
 
     fn export_all_to(&mut self, folder: &Path) {
-        let Some(preset) = self.current_preset() else {
-            return;
+        let looks = match self.export_looks() {
+            Ok(looks) => looks,
+            Err(error) => return self.export_failed(error),
         };
-        let mut names = OutputNames::default();
-        let jobs = self
-            .items
-            .iter()
-            .filter(|item| item.exportable())
-            .map(|item| ExportJob {
-                photo: item.path.clone(),
-                target: folder.join(names.next(&item.path, &preset.name)),
-                nudge: item.nudge,
-            })
-            .collect();
-        self.start_export(jobs);
+        let items: Vec<&Item> = self.items.iter().filter(|item| item.exportable()).collect();
+        let jobs = self.export_jobs(&looks, &items, folder);
+        self.start_export(looks, jobs, Some(folder.to_owned()));
     }
 
-    fn start_export(&mut self, jobs: Vec<ExportJob>) {
-        let (Some(preset), Some(backdrop)) =
-            (self.current_preset().cloned(), self.active_backdrop())
-        else {
-            return;
-        };
+    fn start_export(
+        &mut self,
+        looks: Vec<(Preset, Backdrop)>,
+        jobs: Vec<ExportJob>,
+        folder: Option<PathBuf>,
+    ) {
         let total = jobs.len();
         let _ = self.worker.send(Request::Export(Box::new(ExportBatch {
-            preset,
-            backdrop,
+            looks,
+            settings: self.settings.clone(),
             jobs,
         })));
+        self.export_folder = folder;
         self.export = ExportState::Running { done: 0, total };
+    }
+
+    fn export_failed(&mut self, error: String) {
+        self.export = ExportState::Finished {
+            message: "Nothing was saved.".into(),
+            failed: vec![format!("Couldn't load {error}")],
+        };
+    }
+
+    fn save_settings(&mut self) {
+        self.settings_dirty = false;
+        if let Some(path) = &self.settings_path {
+            self.settings_error = self
+                .settings
+                .save(path)
+                .err()
+                .map(|e| format!("The export settings couldn't be saved: {e}"));
+        }
     }
 
     // ----- panels -----
@@ -1106,6 +1226,20 @@ impl Studio {
 
     fn export_section(&mut self, ui: &mut egui::Ui) {
         ui.strong("Export");
+        ui.small(self.export_summary());
+        if ui.button("Export options…").clicked() {
+            self.options_open = true;
+        }
+        if let Some(problem) = self.settings.name_problem() {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+        }
+        if let Some(error) = &self.sizes_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
         let ready = self.items.iter().filter(|i| i.exportable()).count();
         let selected_ready = self.selected_item().is_some_and(Item::exportable);
         let can_export = self.can_export();
@@ -1143,6 +1277,119 @@ impl Studio {
                     ui.colored_label(ui.visuals().error_fg_color, failure);
                 }
             }
+        }
+    }
+
+    /// The export options, in a window of their own so the controls panel stays short.
+    fn options_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.options_open;
+        let mut done = false;
+        egui::Window::new("Export options")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                self.export_options(ui);
+                ui.add_space(6.0);
+                done = ui.button("Done").clicked();
+            });
+        self.options_open = open && !done;
+    }
+
+    /// One line saying what an export will write, such as "PNG, 2 presets, 3 sizes".
+    fn export_summary(&self) -> String {
+        let presets = self.export_looks().map_or(1, |looks| looks.len());
+        let sizes = 1 + self.settings.extra_sizes.len();
+        let mut format = self.settings.format.describe().to_string();
+        if self.settings.format == Format::Jpeg {
+            format.push_str(&format!(" at quality {}", self.settings.jpeg_quality));
+        }
+        let mut parts = vec![format];
+        parts.push(if presets == 1 {
+            "this preset".into()
+        } else {
+            format!("{presets} presets")
+        });
+        if sizes > 1 {
+            parts.push(format!("{sizes} sizes"));
+        }
+        if self.settings.folder_per_preset {
+            parts.push("a folder per preset".into());
+        }
+        parts.join(", ")
+    }
+
+    fn export_options(&mut self, ui: &mut egui::Ui) {
+        let mut settings = self.settings.clone();
+
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut settings.format, Format::Png, "PNG");
+            ui.radio_value(&mut settings.format, Format::Jpeg, "JPEG");
+        });
+        if settings.format == Format::Jpeg {
+            ui.add(egui::Slider::new(&mut settings.jpeg_quality, 1..=100).text("Quality"));
+            colour_field(ui, "Fill", &mut settings.jpeg_fill);
+            ui.small(
+                "JPEG has no transparency: the fill shows in a circle's corners and \
+                 behind a transparent background.",
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.label("Also export with:");
+        let current = self.current_preset().map(|p| p.name.clone());
+        let names: Vec<String> = self
+            .library
+            .as_ref()
+            .map(|l| l.presets.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        for name in names.iter().filter(|n| Some(*n) != current.as_ref()) {
+            let mut ticked = settings.also_presets.contains(name);
+            if ui.checkbox(&mut ticked, name).changed() {
+                if ticked {
+                    settings.also_presets.push(name.clone());
+                } else {
+                    settings.also_presets.retain(|n| n != name);
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        let sizes = labelled(ui, "Extra sizes", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.sizes_text).desired_width(120.0))
+        });
+        if sizes.changed() {
+            match ExportSettings::parse_sizes(&self.sizes_text) {
+                Ok(sizes) => {
+                    settings.extra_sizes = sizes;
+                    self.sizes_error = None;
+                }
+                Err(error) => self.sizes_error = Some(error),
+            }
+        }
+        ui.small("Long edge in pixels, such as 2000, 400. The preset's own size is always saved.");
+
+        ui.add_space(4.0);
+        labelled(ui, "File names", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut settings.name_pattern).desired_width(150.0))
+        });
+        ui.small(format!("Made from {}.", NAME_PARTS.join(", ")));
+        if let (Some(item), Some(preset)) = (self.selected_item(), self.current_preset())
+            && settings.name_problem().is_none()
+        {
+            let example = plan_outputs(std::slice::from_ref(&item.path), &[preset], &settings);
+            if let Some(first) = example.first().and_then(|outputs| outputs.first()) {
+                ui.small(format!("For example: {}", first.path.display()));
+            }
+        }
+        ui.checkbox(&mut settings.folder_per_preset, "A folder for each preset");
+
+        if settings != self.settings {
+            self.settings = settings;
+            // Saved once the mouse is let go, not on every step of a slider.
+            self.settings_dirty = true;
         }
     }
 
@@ -1320,6 +1567,7 @@ impl eframe::App for Studio {
             .exact_size(250.0)
             .show(ui, |ui| self.photo_list(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_area(ui));
+        self.options_window(&ctx);
 
         // Once the photo stops moving, replace a draft preview with a full one.
         if self.preview_dirty || (self.preview_is_draft && !self.moving) {
@@ -1327,6 +1575,9 @@ impl eframe::App for Studio {
             ctx.request_repaint();
         }
         self.moving = false;
+        if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.save_settings();
+        }
         if self.refresh_thumbs(&ctx) {
             ctx.request_repaint();
         }
@@ -1401,6 +1652,15 @@ fn colour_field(ui: &mut egui::Ui, text: &str, colour: &mut Color) -> bool {
         changed
     })
     .inner
+}
+
+/// Sizes as they'd be typed: "2000, 400".
+fn sizes_text(sizes: &[u32]) -> String {
+    sizes
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A paler version of `colour`, as the other end of a new gradient.

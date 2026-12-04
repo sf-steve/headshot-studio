@@ -6,7 +6,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 
 ## Layout
 
-- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs: loading, saving, name checks, copying background images into `backgrounds/`), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
+- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs: loading, saving, name checks, copying background images into `backgrounds/`), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), `ExportSettings` and `plan_outputs` (export.rs: formats, extra sizes, file names, `settings.json`), and the batch helpers `photos_in` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
 - `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [512|portrait|lite]`. The 512 model (BiRefNet 512x512, fp16) is the default, then portrait, then lite, whichever is present first; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
@@ -43,10 +43,12 @@ Use the CLI on real photos and look at the resulting PNGs:
 ```sh
 cargo run --release -p headshot-cli -- compose <photos...> --preset navy --out-dir out --mask-cache masks
 cargo run --release -p headshot-cli -- batch <folder> --preset navy --out-dir out --mask-cache masks
+# several presets, an extra 400px copy, JPEG, a folder per preset:
+cargo run --release -p headshot-cli -- batch <folder> -p navy -p "navy circle" --size 400 --format jpeg --folder-per-preset --out-dir out --mask-cache masks
 cargo run --release -p headshot-cli --example contact_sheet -- sheet.png 5 240 out/*.png
 ```
 
-Masks are saved the first time and reused after, so re-framing skips the model. Without `--mask-cache` they go to the app's own cache (`~/Library/Caches/Headshot-Studio/masks`), so pass a scratch folder for test photos. Outputs are named `<photo>-<preset>.png`. Look at a contact sheet rather than one image at a time. The output lists each photo with any framing notes ("check: …"), then a summary of what was written, what to check and what failed.
+Masks are saved the first time and reused after, so re-framing skips the model. Without `--mask-cache` they go to the app's own cache (`~/Library/Caches/Headshot-Studio/masks`), so pass a scratch folder for test photos. Outputs are named `<photo>-<preset>.png` by default (`--name` changes the pattern; extra sizes add `-<w>x<h>`). Look at a contact sheet rather than one image at a time. The output lists each photo with any framing notes ("check: …"), then a summary of what was written, what to check and what failed.
 
 For the app, the UI tests in `crates/app/src/tests.rs` drive the real `Studio` through `egui_kittest` and can save screenshots. Extend the ignored end-to-end test (it needs the model and a folder of at least three photos) rather than launching the window and clicking by hand:
 

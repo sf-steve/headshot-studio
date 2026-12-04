@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
-    Backdrop, Look, Mask, MaskCache, Nudge, OutputNames, Photo, PresetLibrary, Quality, Segmenter,
-    Source, analyse, cutout, default_model_path, load, photos_in, render,
+    Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Format, Look, Mask, MaskCache, Nudge,
+    Photo, Preset, PresetLibrary, Quality, Segmenter, Source, analyse, cutout, default_model_path,
+    load, photos_in, plan_outputs, render, save_image,
 };
 
 #[derive(Parser)]
@@ -41,6 +42,9 @@ enum Command {
         #[command(flatten)]
         look: LookArgs,
 
+        #[command(flatten)]
+        export: ExportArgs,
+
         /// Move right by this fraction of the canvas width (negative moves left).
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         nudge_x: f32,
@@ -68,6 +72,9 @@ enum Command {
 
         #[command(flatten)]
         look: LookArgs,
+
+        #[command(flatten)]
+        export: ExportArgs,
     },
 
     /// List the presets and where the presets file lives.
@@ -106,9 +113,9 @@ struct Engine {
 
 #[derive(Args)]
 struct LookArgs {
-    /// Preset name (see `headshot presets`).
-    #[arg(short, long)]
-    preset: String,
+    /// Preset name (see `headshot presets`). Repeat to export with several presets.
+    #[arg(short, long, required = true)]
+    preset: Vec<String>,
 
     /// Presets file. Defaults to presets.json in the app's config folder.
     #[arg(long)]
@@ -119,6 +126,87 @@ struct LookArgs {
     transparent: bool,
 }
 
+#[derive(Args)]
+struct ExportArgs {
+    /// File format. Defaults to the -o file's extension, or PNG.
+    #[arg(long, value_enum)]
+    format: Option<FormatArg>,
+
+    /// JPEG quality, 1 to 100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+
+    /// Colour behind transparent parts of a JPEG, as #rrggbb.
+    #[arg(long, default_value = "#ffffff", value_parser = parse_color)]
+    fill: Color,
+
+    /// Also write a copy with this long edge in pixels. Repeat for several sizes.
+    #[arg(long = "size")]
+    sizes: Vec<u32>,
+
+    /// File names, from {photo}, {preset} and {size}.
+    #[arg(long, default_value = DEFAULT_NAME_PATTERN)]
+    name: String,
+
+    /// Put each preset's files in a folder named after the preset.
+    #[arg(long)]
+    folder_per_preset: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Png,
+    Jpeg,
+}
+
+impl ExportArgs {
+    /// The settings these options ask for. `file` is the -o file, if there is one.
+    fn settings(&self, file: Option<&Path>) -> Result<ExportSettings> {
+        let from_extension = file
+            .and_then(|f| f.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+        let format = match self.format {
+            Some(FormatArg::Png) => Format::Png,
+            Some(FormatArg::Jpeg) => Format::Jpeg,
+            None if from_extension => Format::Jpeg,
+            None => Format::Png,
+        };
+        let settings = ExportSettings {
+            format,
+            jpeg_quality: self.quality,
+            jpeg_fill: self.fill,
+            extra_sizes: ExportSettings::parse_sizes(
+                &self
+                    .sizes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .map_err(anyhow::Error::msg)?,
+            name_pattern: self.name.clone(),
+            folder_per_preset: self.folder_per_preset,
+            also_presets: Vec::new(),
+        };
+        if let Some(problem) = settings.name_problem() {
+            bail!("--name: {problem}");
+        }
+        Ok(settings)
+    }
+}
+
+fn parse_color(text: &str) -> std::result::Result<Color, String> {
+    text.parse::<Color>().map_err(|e| e.to_string())
+}
+
+/// Where framed pictures go.
+enum Destination {
+    /// `-o`: exactly one file.
+    File(PathBuf),
+    /// `--out-dir`: named by the export settings.
+    Folder(PathBuf),
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Cutout { io, engine, mask } => run_cutout(&io, &engine, mask),
@@ -126,36 +214,47 @@ fn main() -> Result<()> {
             io,
             engine,
             look,
+            export,
             nudge_x,
             nudge_y,
             zoom,
         } => {
-            let mut names = OutputNames::default();
-            let targets = targets(&io, |input| names.next(input, &look.preset))?;
+            let destination = match (&io.output, &io.out_dir) {
+                (Some(_), _) if io.inputs.len() > 1 => {
+                    bail!("-o/--output takes a single input; use --out-dir for several")
+                }
+                (Some(file), _) => Destination::File(file.clone()),
+                (None, Some(dir)) => Destination::Folder(dir.clone()),
+                (None, None) => bail!("give -o <file> or --out-dir <folder>"),
+            };
+            let settings = export.settings(io.output.as_deref())?;
             let nudge = Nudge {
                 x: nudge_x,
                 y: nudge_y,
                 zoom,
             };
-            run_framed(&io.inputs, &targets, &engine, &look, nudge)
+            run_framed(&io.inputs, &destination, &engine, &look, &settings, nudge)
         }
         Command::Batch {
             folder,
             out_dir,
             engine,
             look,
+            export,
         } => {
             let inputs = photos_in(&folder)?;
             if inputs.is_empty() {
                 bail!("no JPEG or PNG photos in {}", folder.display());
             }
-            create_dir(&out_dir)?;
-            let mut names = OutputNames::default();
-            let targets: Vec<_> = inputs
-                .iter()
-                .map(|input| out_dir.join(names.next(input, &look.preset)))
-                .collect();
-            run_framed(&inputs, &targets, &engine, &look, Nudge::default())
+            let settings = export.settings(None)?;
+            run_framed(
+                &inputs,
+                &Destination::Folder(out_dir),
+                &engine,
+                &look,
+                &settings,
+                Nudge::default(),
+            )
         }
         Command::Presets { presets } => run_presets(presets),
     }
@@ -257,33 +356,44 @@ fn run_cutout(io: &InputOutput, engine: &Engine, write_mask: bool) -> Result<()>
 
 fn run_framed(
     inputs: &[PathBuf],
-    targets: &[PathBuf],
+    destination: &Destination,
     engine: &Engine,
     look: &LookArgs,
+    settings: &ExportSettings,
     nudge: Nudge,
 ) -> Result<()> {
     let library = load_presets(look.presets.clone())?;
-    let Some(preset) = library.find(&look.preset) else {
-        let names: Vec<_> = library.presets.iter().map(|p| p.name.as_str()).collect();
-        bail!(
-            "no preset called '{}'. Available: {}",
-            look.preset,
-            names.join(", ")
-        );
-    };
-    let backdrop = if look.transparent {
-        Backdrop::Transparent
-    } else {
-        Backdrop::from_background(&preset.background, library.base_dir())?
-    };
-    let look = Look {
-        preset,
-        backdrop: &backdrop,
-    };
+    let presets = look
+        .preset
+        .iter()
+        .map(|name| {
+            library.find(name).with_context(|| {
+                let names: Vec<_> = library.presets.iter().map(|p| p.name.as_str()).collect();
+                format!("no preset called '{name}'. Available: {}", names.join(", "))
+            })
+        })
+        .collect::<Result<Vec<&Preset>>>()?;
+    let backdrops = presets
+        .iter()
+        .map(|preset| {
+            if look.transparent {
+                Ok(Backdrop::Transparent)
+            } else {
+                Backdrop::from_background(&preset.background, library.base_dir())
+            }
+        })
+        .collect::<headshot_core::Result<Vec<_>>>()?;
+
+    let plan = plan_outputs(inputs, &presets, settings);
+    if let Destination::File(_) = destination
+        && plan.first().is_some_and(|outputs| outputs.len() > 1)
+    {
+        bail!("-o writes one file; with several presets or sizes, use --out-dir");
+    }
 
     let mut masks = Masks::new(engine);
-    let (mut written, mut to_check, mut failed) = (0, Vec::new(), Vec::new());
-    for (input, target) in inputs.iter().zip(targets) {
+    let (mut files, mut done, mut to_check, mut failed) = (0, 0, Vec::new(), Vec::new());
+    for (input, outputs) in inputs.iter().zip(&plan) {
         let (photo, mask) = match masks.load(input) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -303,32 +413,49 @@ fn run_framed(
             factor: 1.0,
             subject: &subject,
         };
-        let rendered = render(
-            source,
-            look,
-            nudge,
-            (preset.width, preset.height),
-            Quality::Final,
-        );
-        if let Err(error) = save(&rendered.image, target) {
-            eprintln!("{}: {}", input.display(), describe(&error));
-            failed.push(input);
-            continue;
+        let mut notes = Vec::new();
+        let mut photo_failed = false;
+        for output in outputs {
+            let look = Look {
+                preset: presets[output.preset],
+                backdrop: &backdrops[output.preset],
+            };
+            let rendered = render(source, look, nudge, output.size, Quality::Final);
+            let target = match destination {
+                Destination::File(file) => file.clone(),
+                Destination::Folder(dir) => dir.join(&output.path),
+            };
+            if let Err(error) = save_image(&rendered.image, &target, settings) {
+                eprintln!("{}: {error}", input.display());
+                photo_failed = true;
+                continue;
+            }
+            files += 1;
+            eprintln!("{} -> {}", input.display(), target.display());
+            for note in rendered.notes.iter().map(|n| n.message()) {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
         }
-        written += 1;
-
-        let notes: Vec<_> = rendered.notes.iter().map(|n| n.message()).collect();
-        eprintln!("{} -> {}", input.display(), target.display());
         for note in &notes {
             eprintln!("    check: {note}");
         }
-        if !notes.is_empty() {
+        if !outputs.is_empty() && !photo_failed {
+            done += 1;
+        }
+        if photo_failed {
+            failed.push(input);
+        } else if !notes.is_empty() {
             to_check.push(input);
         }
     }
 
-    if inputs.len() > 1 {
-        eprintln!("\nWrote {written} of {}.", inputs.len());
+    if inputs.len() > 1 || files > 1 {
+        eprintln!(
+            "\nWrote {files} files for {done} of {} photos.",
+            inputs.len()
+        );
         for (heading, list) in [("To check", &to_check), ("Failed", &failed)] {
             if !list.is_empty() {
                 eprintln!("{heading} ({}):", list.len());
