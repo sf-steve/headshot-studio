@@ -382,6 +382,90 @@ fn unreadable_settings_fall_back_to_the_defaults_and_say_so() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn presets_shared_by_one_person_can_be_imported_by_another() {
+    let (mine, theirs) = (temp_dir("share-mine"), temp_dir("share-theirs"));
+
+    // Mine: Navy made red, plus an image preset of my own.
+    let mut harness = studio_without_model(&mine);
+    harness.run_steps(2);
+    let wall = mine.join("wall.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([20, 160, 90]))
+        .save(&wall)
+        .unwrap();
+    click(&mut harness, "Edit");
+    retype(&mut harness, "Colour", "#cc2222");
+    click(&mut harness, "Save");
+    click(&mut harness, "New");
+    retype(&mut harness, "Name", "Brand wall");
+    harness.state_mut().set_background_image(&wall);
+    harness.run_steps(2); // let the layout settle before clicking
+    click(&mut harness, "Save");
+    assert!(harness.state().editor.is_none());
+    // What "Share presets…" does after the save dialog.
+    let shared = mine.join("headshot-presets.zip");
+    harness.state_mut().share_presets_to(&shared);
+    harness.run_steps(2);
+    harness.get_by_label_contains("Saved 5 presets to headshot-presets.zip");
+    drop(harness);
+    std::fs::remove_file(&wall).unwrap(); // the shared file must carry its own copy
+
+    // Theirs: the same four starting presets, so four would be replaced.
+    let mut harness = studio_without_model(&theirs);
+    harness.run_steps(2);
+    harness.state_mut().import_presets_from(&shared);
+    harness.run_steps(2);
+    harness.get_by_label("Importing replaces your presets: Navy, Sunrise, Dots, Navy circle.");
+    click(&mut harness, "Don't import");
+    assert!(harness.state().pending_import.is_none());
+    assert_eq!(preset_names(&harness).len(), 4, "nothing imported");
+
+    harness.state_mut().import_presets_from(&shared);
+    harness.run_steps(2);
+    click(&mut harness, "Replace them");
+    harness.get_by_label("Imported 5 presets (1 new, 4 replaced).");
+    let saved = PresetLibrary::load(&theirs.join("presets.json")).unwrap();
+    assert_eq!(
+        saved.find("Navy").unwrap().background,
+        Background::Solid {
+            color: Color([0xcc, 0x22, 0x22])
+        },
+        "the replaced preset is mine now"
+    );
+    let brand = saved.find("Brand wall").unwrap();
+    let Ok(Backdrop::Pattern { image, .. }) =
+        Backdrop::from_background(&brand.background, saved.base_dir())
+    else {
+        panic!("the image came along: {:?}", brand.background)
+    };
+    assert_eq!(image.get_pixel(0, 0).0, [20, 160, 90]);
+    // Navy was on screen, so the screen shows the imported version.
+    assert!(matches!(
+        harness.state().backdrop,
+        Ok(Backdrop::Solid(Color([0xcc, 0x22, 0x22])))
+    ));
+    drop(harness);
+    std::fs::remove_dir_all(&mine).unwrap();
+    std::fs::remove_dir_all(&theirs).unwrap();
+}
+
+#[test]
+fn a_file_that_isnt_shared_presets_is_refused_with_a_reason() {
+    let dir = temp_dir("share-bad");
+    std::fs::write(dir.join("holiday.zip"), b"not a zip at all").unwrap();
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    harness
+        .state_mut()
+        .import_presets_from(&dir.join("holiday.zip"));
+    harness.run_steps(2);
+    harness.get_by_label_contains("Couldn't import");
+    harness.get_by_label_contains("isn't a shared presets file");
+    assert_eq!(preset_names(&harness).len(), 4);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Drives a batch session with the real model and writes screenshots. Needs the model
 /// file and a folder of headshots, so it only runs when asked:
 ///
@@ -565,6 +649,16 @@ fn drive_a_batch_session_end_to_end() {
     ));
     shot(&mut harness, "5-image-background");
     click(&mut harness, "Cancel");
+
+    // Share the presets, then import them again: every name clashes, so it asks first.
+    let shared = out.join("headshot-presets.zip");
+    harness.state_mut().share_presets_to(&shared);
+    harness.state_mut().import_presets_from(&shared);
+    harness.run_steps(3);
+    harness.get_by_label_contains("Importing replaces your presets");
+    shot(&mut harness, "6-import-asks-first");
+    click(&mut harness, "Replace them");
+    harness.get_by_label_contains("Imported 4 presets (0 new, 4 replaced)");
 
     // With nothing left to do, the model is unloaded to give its memory back.
     wait_until(

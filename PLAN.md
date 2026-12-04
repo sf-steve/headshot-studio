@@ -234,11 +234,27 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Eight core tests cover naming, clashes, sizes, patterns, the settings file, and JPEG and PNG encoding.
     - Three new UI tests cover settings kept across a restart, problems blocking export, and unreadable settings.
     - The end-to-end session now also exports JPEGs with two presets, a 300px copy and a folder per preset, and counts the files.
-- [ ] **8. Sharing presets.**
+- [x] **8. Sharing presets.**
   - "Export presets…" writes one `.zip` holding `presets.json` and the background images it uses.
   - "Import presets…" adds a colleague's zip. A preset with the same name as one already there replaces it, after a confirmation that lists which ones. Its images are copied into `backgrounds`, renamed if they'd clash.
   - Import reads only `presets.json` and the image files the presets name, using bare file names, so a crafted zip can't write anywhere else. It checks everything before changing anything.
   - Tests: export then import round-trips; replacing by name; a clashing image is renamed; a zip with a path such as `../x` is refused.
+
+  **Results (2026-12-04):**
+  - "Share presets…" and "Import presets…" sit under "Reload presets". Sharing writes `headshot-presets.zip`:
+    - `presets.json`, with every image background rewritten to `backgrounds/<name>`
+    - the images themselves: an image used twice is stored once, and two different images with the same name get numbered names
+  - Import adds new presets at the end and replaces same-named ones (ignoring case) in place. If anything would be replaced it first says "Importing replaces your presets: …", with "Replace them" and "Don't import". Afterwards it reports "Imported 5 presets (1 new, 4 replaced)". The preset on screen is redrawn if it was replaced.
+  - Reading a shared file trusts nothing:
+    - It reads only `presets.json` and the images its presets name, and only as `backgrounds/<bare name>`. It refuses `../x.png`, `backgrounds/../../x.png`, absolute paths, nested folders and hidden files.
+    - Each file inside may unpack to at most 64 MB, and each image must decode.
+    - Presets need names that are unique (ignoring case), canvas sizes from 16 to 10,000 pixels, and at most 500 presets.
+    - All of this is checked before anything is written. Images are then written under names chosen here, inside our own `backgrounds` folder, never over a different image. The presets file is only replaced once the new list has been saved.
+  - The `zip` crate (MIT) is used with only its pure-Rust deflate, so there are no C libraries for the Windows build. Files inside the zip are dated 1980, as the crate's date support is left off. That's cosmetic.
+  - Tests:
+    - Five core tests: a round trip with images, replacing in place, an image clash, eight kinds of bad file (none of which write anything), and the name rule.
+    - Two UI tests: one person edits and shares, another imports, first declining and then replacing; and a file that isn't shared presets.
+    - The end-to-end session shares and re-imports and screenshots the confirmation. That screenshot caught the three buttons overflowing the panel, so Share and Import now have their own row.
 
 ## After the milestones
 

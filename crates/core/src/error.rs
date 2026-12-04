@@ -38,6 +38,9 @@ pub enum Error {
         source: serde_json::Error,
     },
 
+    #[error("{path} can't be used: {reason}")]
+    Shared { path: PathBuf, reason: String },
+
     #[error("model file not found at {0}; run scripts/fetch-model.sh")]
     ModelMissing(PathBuf),
 

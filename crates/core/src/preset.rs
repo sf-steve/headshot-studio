@@ -79,8 +79,8 @@ impl Default for FramingTargets {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PresetFile {
-    presets: Vec<Preset>,
+pub(crate) struct PresetFile {
+    pub presets: Vec<Preset>,
 }
 
 /// The presets file, loaded.
@@ -189,7 +189,10 @@ impl PresetLibrary {
             path: folder.clone(),
             source,
         })?;
-        let name = free_file_name(&folder, source, &bytes);
+        let file_name = source
+            .file_name()
+            .map_or_else(|| "background".into(), |n| n.to_string_lossy().into_owned());
+        let name = free_file_name(&folder, &file_name, &bytes);
         let target = folder.join(&name);
         if !target.exists() {
             std::fs::write(&target, &bytes).map_err(|source| Error::Write {
@@ -224,25 +227,30 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
 }
 
 /// Folder beside the presets file that holds background images.
-const BACKGROUNDS: &str = "backgrounds";
+pub(crate) const BACKGROUNDS: &str = "backgrounds";
 
-/// A name in `folder` for `source`'s file: its own name if that's free or already holds
-/// these exact bytes, otherwise `name-2.png`, `name-3.png` and so on.
-fn free_file_name(folder: &Path, source: &Path, bytes: &[u8]) -> String {
-    let stem = source
+/// A name in `folder` for a file called `file_name`: that name if it's free or already
+/// holds these exact bytes, otherwise `name-2.png`, `name-3.png` and so on.
+pub(crate) fn free_file_name(folder: &Path, file_name: &str, bytes: &[u8]) -> String {
+    numbered_names(file_name)
+        .find(|name| {
+            let path = folder.join(name);
+            !path.exists() || std::fs::read(&path).is_ok_and(|existing| existing == bytes)
+        })
+        .unwrap_or_default()
+}
+
+/// `name.png`, then `name-2.png`, `name-3.png`…
+pub(crate) fn numbered_names(file_name: &str) -> impl Iterator<Item = String> {
+    let path = Path::new(file_name);
+    let stem = path
         .file_stem()
         .map_or_else(|| "background".into(), |s| s.to_string_lossy().into_owned());
-    let extension = source
+    let extension = path
         .extension()
         .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
-    let usable = |name: &str| {
-        let path = folder.join(name);
-        !path.exists() || std::fs::read(&path).is_ok_and(|existing| existing == bytes)
-    };
     std::iter::once(format!("{stem}{extension}"))
-        .chain((2..).map(|n| format!("{stem}-{n}{extension}")))
-        .find(|name| usable(name))
-        .unwrap_or_default()
+        .chain((2..).map(move |n| format!("{stem}-{n}{extension}")))
 }
 
 /// Placeholder brand presets, one of each background type.

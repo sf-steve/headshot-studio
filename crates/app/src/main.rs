@@ -13,7 +13,8 @@ use eframe::egui::{
 use headshot_core::{
     Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, MaskCache,
     NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, Preset, PresetLibrary, Quality, Reduced,
-    Source, default_model_path, is_photo, photos_in, plan_outputs, render, scaled_size,
+    SharedPresets, Source, default_model_path, is_photo, photos_in, plan_outputs, render,
+    scaled_size,
 };
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
@@ -138,6 +139,11 @@ struct Studio {
     editor: Option<Editor>,
     /// "Delete" was pressed and is waiting for confirmation.
     confirm_delete: bool,
+    /// Shared presets that would replace some of ours, waiting for the go-ahead, with
+    /// the names they'd replace.
+    pending_import: Option<(SharedPresets, Vec<String>)>,
+    /// How the last share or import went: `Ok` for news, `Err` for a problem.
+    presets_notice: Option<Result<String, String>>,
 
     items: Vec<Item>,
     selected: Option<usize>,
@@ -199,6 +205,8 @@ impl Studio {
             transparent: false,
             editor: None,
             confirm_delete: false,
+            pending_import: None,
+            presets_notice: None,
             items: Vec::new(),
             selected: None,
             preview: None,
@@ -447,6 +455,70 @@ impl Studio {
             .save()
             .err()
             .map(|error| format!("Couldn't save the presets: {error}"));
+        self.load_backdrop();
+    }
+
+    // ----- sharing presets -----
+
+    /// Writes every preset, with its images, into one file for colleagues.
+    fn share_presets_to(&mut self, target: &Path) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        self.presets_notice = Some(match library.export_shared(target) {
+            Ok(()) => Ok(format!(
+                "Saved {} presets to {}. Colleagues can add them with Import presets.",
+                library.presets.len(),
+                file_name(target)
+            )),
+            Err(error) => Err(format!("Couldn't share the presets: {error}")),
+        });
+    }
+
+    /// Reads a colleague's presets. If any would replace one of ours, waits for the
+    /// go-ahead; otherwise adds them straight away.
+    fn import_presets_from(&mut self, source: &Path) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        self.pending_import = None;
+        match SharedPresets::read(source) {
+            Ok(shared) => {
+                let replaced = shared.replaces(library);
+                if replaced.is_empty() {
+                    self.finish_import(shared);
+                } else {
+                    self.presets_notice = None;
+                    self.pending_import = Some((shared, replaced));
+                }
+            }
+            Err(error) => self.presets_notice = Some(Err(format!("Couldn't import: {error}"))),
+        }
+    }
+
+    fn confirm_import(&mut self) {
+        if let Some((shared, _)) = self.pending_import.take() {
+            self.finish_import(shared);
+        }
+    }
+
+    fn finish_import(&mut self, shared: SharedPresets) {
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        self.presets_notice = Some(match library.import_shared(shared) {
+            Ok(summary) => {
+                let total = summary.added.len() + summary.replaced.len();
+                Ok(format!(
+                    "Imported {total} {} ({} new, {} replaced).",
+                    if total == 1 { "preset" } else { "presets" },
+                    summary.added.len(),
+                    summary.replaced.len()
+                ))
+            }
+            Err(error) => Err(format!("Couldn't import: {error}")),
+        });
+        // The preset on screen may have been replaced.
         self.load_backdrop();
     }
 
@@ -1007,6 +1079,63 @@ impl Studio {
         }
         if ui.small_button("Reload presets").clicked() {
             self.reload_presets();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.library.is_some(),
+                    egui::Button::new("Share presets…").small(),
+                )
+                .on_hover_text("Save every preset, with its images, in one file for colleagues.")
+                .clicked()
+                && let Some(target) = rfd::FileDialog::new()
+                    .set_file_name("headshot-presets.zip")
+                    .add_filter("Shared presets", &["zip"])
+                    .save_file()
+            {
+                self.share_presets_to(&target);
+            }
+            if ui
+                .add_enabled(
+                    self.library.is_some(),
+                    egui::Button::new("Import presets…").small(),
+                )
+                .on_hover_text("Add presets a colleague shared.")
+                .clicked()
+                && let Some(source) = rfd::FileDialog::new()
+                    .add_filter("Shared presets", &["zip"])
+                    .pick_file()
+            {
+                self.import_presets_from(&source);
+            }
+        });
+        if let Some((_, replaced)) = &self.pending_import {
+            ui.label(format!(
+                "Importing replaces your {}: {}.",
+                if replaced.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                replaced.join(", ")
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Replace them").clicked() {
+                    self.confirm_import();
+                }
+                if ui.button("Don't import").clicked() {
+                    self.pending_import = None;
+                }
+            });
+        }
+        match &self.presets_notice {
+            Some(Ok(news)) => {
+                ui.add(egui::Label::new(news.as_str()).wrap());
+            }
+            Some(Err(problem)) => {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
+            None => {}
         }
         if let Some(library) = &self.library {
             ui.add(
