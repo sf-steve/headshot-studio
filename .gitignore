@@ -1,0 +1,7 @@
+/target
+/models/*.onnx
+/test-photos/
+/out/
+.DS_Store
+.idea/
+.claude/settings.local.json

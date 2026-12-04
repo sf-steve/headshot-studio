@@ -1,0 +1,27 @@
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("could not read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("could not decode {path}: {source}")]
+    Decode {
+        path: PathBuf,
+        source: image::ImageError,
+    },
+
+    #[error("model file not found at {0}; run scripts/fetch-model.sh")]
+    ModelMissing(PathBuf),
+
+    #[error("model error: {0}")]
+    Model(#[from] ort::Error),
+
+    #[error("model output was not the expected shape: {0}")]
+    UnexpectedOutput(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

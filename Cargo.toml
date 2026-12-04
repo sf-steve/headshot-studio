@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli", "crates/app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+headshot-core = { path = "crates/core" }
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+eframe = "0.38"
+image = "0.25.10"
+ndarray = "0.17"
+ort = "=2.0.0-rc.15"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Inference is slow in debug builds; optimise dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 3

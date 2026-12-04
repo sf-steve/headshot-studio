@@ -1,0 +1,138 @@
+# Headshot Studio: plan
+
+A desktop app for stylising speaker headshots: remove the background, place the person on a branded colour, gradient or pattern, frame them consistently, and export. It is written entirely in Rust: an engine library does the inference and compositing, an egui app provides the UI, and a small CLI exposes the same engine headlessly.
+
+Built with Claude Code. Correctness comes from the compiler, strict lints, tests and checking real output images, rather than from reading the Rust by eye. The CLI exists partly so the engine can be run on real photos and its output images checked.
+
+## Stack
+
+- **UI:** egui via eframe. It suits a small tool UI (file list, preset picker, sliders, preview). Everything stays in one language and one toolchain, so the compiler checks the UI too.
+- **Rust crates (expected; check current versions and APIs when adding them):**
+  - `eframe` / `egui`: the app window and UI
+  - `ort`: ONNX Runtime bindings for model inference
+  - `image`: decode, resize, composite, encode
+  - `ndarray`: tensor shaping between `image` and `ort`
+  - `serde` / `serde_json`: presets
+  - `clap`: CLI arguments
+  - `rfd`: native file and folder pickers
+- **Model:** BiRefNet, exported to ONNX (MIT-licensed). Before committing to it:
+  - Find a ready-made ONNX export (Hugging Face has community exports; the lite variant is worth trying first for speed).
+  - Confirm the input size and normalisation from the model card rather than assuming them. BiRefNet is commonly run at 1024x1024 with ImageNet mean/std, but verify.
+  - If it's too slow on CPU, compare against a smaller model. Check each candidate's licence: some popular background-removal models are non-commercial only.
+
+## Workspace layout
+
+A Cargo workspace with three crates. Keep it to these three unless there's a clear reason to split further.
+
+- `crates/core` (`headshot-core`, library): loading images, `segment`, framing, `compose`, presets and export. No UI dependencies, so all of it is testable without a window.
+- `crates/cli` (`headshot`, binary): a thin command line over `core`, for example `headshot cutout photo.jpg -o cutout.png` and `headshot compose photo.jpg --preset blue -o out.png`. It also handles batches from the command line.
+- `crates/app` (`headshot-studio`, binary): the eframe app. It calls into `core` and holds no image logic of its own.
+
+The model file lives in `models/` at the workspace root, fetched by a script and gitignored.
+
+### Checks
+
+These run before any change counts as done:
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Fix the code a lint reports rather than silencing it. Tests should assert relationships ("the head is inside the frame", "the top margin grew") rather than exact pixel values.
+
+## Architecture
+
+The `core` crate owns everything that touches pixels, so the preview, the export and the CLI all come from the same code.
+
+- `load(path) -> photo`: decodes the file and applies the EXIF orientation tag. Phone photos are often stored sideways with a rotation flag, and `image` doesn't apply it automatically.
+- `segment(photo) -> mask`: runs the model once per photo. Pre-processing resizes to the model's input size; post-processing resizes the mask back to the photo's original size and aspect ratio. The result is cached in memory, keyed by file path plus modified time, so a replaced file isn't served a stale mask.
+- `compose(photo, mask, preset, framing, size) -> RGBA image`: a pure function, unit-testable without the model.
+- **Preview:** the app keeps a downscaled copy of each photo and its mask (for example 800px on the long edge), made once on load. It runs `compose` on those at preview size on every control change and uploads the result as an egui texture. There's no PNG round trip, so it should be fast enough to update live while dragging.
+- **Export:** the same `compose` call on the full-resolution photo and mask at the preset's output size, written as PNG. A "transparent background" option skips the background layer. A circular crop already needs alpha, so this costs almost nothing.
+- **Threading:** inference runs on a background thread so the window stays responsive. Results come back over a channel and the app requests a repaint.
+
+### Framing without a second model
+
+Auto-centring comes from the mask itself, not from face detection:
+
+- **Main subject:** keep only the largest connected region of the mask, so stray blobs don't pull the centre off. This does not split people who touch: the milestone 1 group photo came out as one merged region. Group photos are therefore treated as one subject and centred as a whole, which is acceptable since this app is for individual headshots.
+- **Top of head:** the first mask row above an alpha threshold.
+- **Horizontal centre:** the centroid of the mask in its top band (roughly the head region).
+- **Scale:** fit so the top of the head sits at the preset's margin, and the head is a preset size relative to the canvas.
+
+Two known weak spots:
+
+- **Hair:** head-band width is inflated by voluminous or curly hair, which would make those people come out smaller. Start with head-band width, but also measure shoulder width (the widest band below the head) and compare the two on the test set. Keep whichever gives more consistent results.
+- **Head cropped at the top:** if the mask touches the top edge, the top of the head is unknown. Drop the top-margin rule for that photo, scale from width alone, and flag it in the UI so the user checks it.
+
+The user can then nudge the result: drag on the preview to move it and scroll to scale, plus sliders for precise values. Add a proper face detector only if this proves unreliable on real photos.
+
+### Presets
+
+A JSON file in the app's config directory, seeded with placeholder brand presets on first run. The app and the CLI read the same file. Each preset has:
+
+- name
+- output size (default 1000x1000)
+- background: solid hex, linear gradient (two stops and an angle), or a pattern image (tiled or cover-scaled)
+- framing defaults: head-top margin and head size
+- optional circular crop
+
+Presets are edited in a text editor, not in the UI (YAGNI).
+
+## Milestones
+
+Each milestone ends in something runnable. Work through them in order and adjust the later ones as the earlier ones teach us things. The riskiest part, the model, comes first.
+
+- [x] **1. Workspace and inference spike.**
+  - Run `git init`, create the workspace with the three crates, and add a `CLAUDE.md` that records the checks and the conventions above.
+  - Add a script that fetches the model into `models/`.
+  - In `core`, implement `load` (with EXIF orientation) and `segment`.
+  - Add `headshot cutout photo.jpg -o out.png` to the CLI. It writes the mask and the cut-out RGBA PNG.
+  - Check the pre- and post-processing on portrait and landscape photos, then time inference on CPU.
+
+  **Results (2026-12-04, M3 Pro, BiRefNet lite, CPU):**
+  - The model loads in about 1.6s, and each photo takes 4 to 8s, including resizing 15 to 18 MP originals.
+  - Masks line up on portrait and landscape photos. Hair edges on a plain background are clean at full resolution.
+  - `ort`'s default device policy turns on CoreML on macOS. With it, the model took about 10 minutes to load and 35s per photo. `Segmenter` now forces CPU.
+  - A group photo comes out as one merged region, and so does a person hugging two dogs. "Keep the largest region" therefore won't isolate a single person in those photos (see framing).
+- [ ] **2. Compose, framing and presets (CLI only).**
+  - Implement `compose` with the three background types, mask-based framing and the circular crop. Load presets.
+  - Add `headshot compose photo.jpg --preset <name> -o out.png` and run it across the test set.
+  - Add unit tests for `compose` and the framing maths using synthetic masks: a plain head shape, a wide-hair shape, a head cropped at the top, and two people.
+  - Compare head width against shoulder width here.
+- [ ] **3. The app.** An eframe window:
+  - open an image and run `segment` on a background thread
+  - pick a preset
+  - live preview from the downscaled cache
+  - drag and scroll to nudge, plus sliders
+  - export a single PNG, optionally with a transparent background
+- [ ] **4. Batch.**
+  - Pick a folder or drop many files, and show a list with a thumbnail per photo. Flag photos where framing couldn't find the top of the head.
+  - Apply one preset to all of them, with per-photo nudges, and export everything to an output folder.
+  - Add `headshot batch <folder> --preset <name> -o <out>` to the CLI.
+- [ ] **5. Stretch.**
+  - GPU execution providers in `ort`: CoreML on macOS, DirectML on Windows. Measure against plain CPU before assuming a win. In milestone 1, CoreML with default settings was much slower than CPU (see above). It may do better with explicit options, such as GPU only rather than the Neural Engine, or a cached compiled model.
+  - Compare the portrait-tuned BiRefNet (`scripts/fetch-model.sh portrait`, about 973 MB) against lite for quality and speed.
+  - A Windows build, unsigned is fine, either on a Windows machine or via a GitHub Actions matrix.
+  - Edge refinement if hair looks rough: mask feathering, or a light decontamination pass to remove the old background's colour fringe. Upscaling the model's mask to full resolution is where soft hair edges will show first.
+
+## Open questions
+
+- **HEIC input.** iPhones save HEIC by default, and `image` can't read it. The options are:
+  - accept JPEG and PNG only, and convert HEIC beforehand (macOS can do this with `sips`)
+  - add `libheif` support, which brings in a C library and complicates the Windows build
+
+  Decide before milestone 3.
+- **Colour profiles.** iPhone photos are usually in Display P3, and `image` ignores embedded profiles, so colours may shift slightly. Treat everything as sRGB at first and revisit if the shift is visible.
+
+## Test material
+
+Collect 10 to 15 real headshots, including some awkward ones: curly or flyaway hair, glasses, busy backgrounds, low contrast against the background, hands near the face, a head cropped at the top, group-style crops, and at least one phone photo with a rotation flag. Keep them outside the repo, or gitignore them, since they show real people.
+
+## Non-goals
+
+- Code signing, notarisation, installers, auto-update
+- A preset editor UI
+- Generative or AI background "replacement": the person's pixels are never redrawn
