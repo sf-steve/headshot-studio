@@ -320,6 +320,7 @@ ONNX Runtime's **WebGPU** support, which runs on Metal on macOS, roughly halves 
 **What changed:**
 - **The CPU arena and memory patterns are off.** Between photos, memory drops back to the model's own size: about 0.9 GB for portrait instead of 8 to 13 GB. Runs are no slower. Six photos now peak at 6.9 GB on the CPU and 7.9 GB on the GPU, against 12 to 14 GB before.
 - **The app unloads the model after 60 quiet seconds** and loads it again (2 to 3s) when a photo needs it. The app shows "Model unloaded to save memory". On the CPU that frees everything. On the GPU, about one model's worth of weights stays reserved by the GPU library, but repeated loads don't add to it.
+  - **Fixed 2026-12-04:** loading the model again after an unload always failed ("only one environment is allowed per process"), and the window only said "the model isn't available". `ort` allows one ONNX Runtime environment per process, ever, even after the first is dropped. The environment is now made once and kept (it's small; the model's memory is in the session, which is still dropped). An ignored core test loads, unloads and reloads the model three times, and the end-to-end session adds a photo after the unload and checks the model runs again. A failed load is now reported with its reason, in the photo's error and in the side panel.
 - **The `Segmenter` reads the input size from the model** rather than assuming 1024, so 512x512 models work.
 
 **What didn't help the peak:**

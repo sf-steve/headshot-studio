@@ -668,6 +668,33 @@ fn drive_a_batch_session_end_to_end() {
         |s| matches!(s.model, ModelState::Resting),
     );
     harness.get_by_label_contains("Model unloaded to save memory");
+
+    // A photo added after that loads the model again. Copied with its masks cleared, so
+    // the model really has to run.
+    std::fs::remove_dir_all(&cache).unwrap();
+    let first = harness.state().items[0].path.clone();
+    let late = scratch.join(format!("added-later-{}", file_name(&first)));
+    std::fs::copy(&first, &late).unwrap();
+    harness.state_mut().add(vec![late.clone()]);
+    wait_until(
+        &mut harness,
+        "the photo added after the unload",
+        Duration::from_secs(60),
+        |s| {
+            s.items
+                .iter()
+                .any(|i| i.path == late && !matches!(i.state, ItemState::Waiting))
+        },
+    );
+    let added = harness.state().items.iter().find(|i| i.path == late);
+    match added.map(|i| &i.state) {
+        Some(ItemState::Ready(_)) => {}
+        Some(ItemState::Failed(error)) => panic!("the reloaded model failed: {error}"),
+        _ => panic!("the photo added later is missing"),
+    }
+    assert!(matches!(harness.state().model, ModelState::Ready(_)));
+    harness.run_steps(2);
+    shot(&mut harness, "7-reloaded-after-unload");
     drop(harness);
     std::fs::remove_dir_all(&scratch).unwrap();
 }

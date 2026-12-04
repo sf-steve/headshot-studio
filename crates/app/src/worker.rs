@@ -101,8 +101,10 @@ pub fn spawn(
             Err(error) => send(Reply::ModelFailed(error)),
         }
 
-        // What the window was last told about the model's device.
+        // What the window was last told about the model's device, and whether it was told
+        // the model failed to load.
         let mut reported = masks.device();
+        let mut reported_failure = masks.failure().is_some();
         loop {
             let request = match request_rx.recv_timeout(unload_after) {
                 Ok(request) => request,
@@ -141,6 +143,11 @@ pub fn spawn(
             if let Some(device) = now.filter(|_| now != reported) {
                 send(Reply::ModelReady(device));
                 reported = now;
+            }
+            // Or loading it again may have failed: say so, rather than "reloads when needed".
+            if let Some(error) = masks.failure().filter(|_| !reported_failure) {
+                send(Reply::ModelFailed(error.to_owned()));
+                reported_failure = true;
             }
         }
     });
@@ -186,6 +193,14 @@ impl Masks {
         }
     }
 
+    /// Why the model couldn't be loaded, if it couldn't.
+    fn failure(&self) -> Option<&str> {
+        match &self.model {
+            Model::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
     /// Unloads the model to free its memory. True if it was loaded.
     fn rest(&mut self) -> bool {
         let loaded = matches!(self.model, Model::Loaded(_));
@@ -204,7 +219,7 @@ impl Masks {
         }
         let segmenter = self
             .segmenter()
-            .map_err(|_| "the model isn't available".to_string())?;
+            .map_err(|error| format!("the model isn't available: {error}"))?;
         let mask = segmenter.segment(photo).map_err(|e| e.to_string())?;
         if let Some(cache) = &self.cache {
             // A cache that can't be written only costs speed later; carry on.

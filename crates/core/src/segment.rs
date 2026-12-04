@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use image::imageops::{self, FilterType};
 use ndarray::{Array2, Array4, ArrayView2};
@@ -123,7 +124,7 @@ impl Segmenter {
         if !model_path.exists() {
             return Err(Error::ModelMissing(model_path.to_owned()));
         }
-        let environment = ort::init().with_name("headshot-studio").build()?;
+        let environment = environment()?;
         let (session, device) = match Device::preferred() {
             Device::Gpu => match open(&environment, model_path, Device::Gpu) {
                 Ok(session) => (session, Device::Gpu),
@@ -180,6 +181,23 @@ impl Segmenter {
             .map_err(|_| Error::UnexpectedOutput(format!("{shape:?}")))?;
         Ok(square.to_owned())
     }
+}
+
+/// ONNX Runtime's environment, made the first time it's needed and kept until the program
+/// ends. `ort` allows only one per process, ever: once one has been made, making another
+/// fails even after the first is dropped, which broke loading the model again after the
+/// app had unloaded it. The environment itself is small; the model's memory is in the
+/// session, which is still dropped on unload.
+fn environment() -> Result<Environment> {
+    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
+    // A panic elsewhere while holding the lock can't leave the slot half-written.
+    let mut slot = ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(environment) = slot.as_ref() {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init().with_name("headshot-studio").build()?;
+    *slot = Some(environment.clone());
+    Ok(environment)
 }
 
 /// Loads the model for `device`.
@@ -331,5 +349,28 @@ mod tests {
         assert!(square_size("input_image", Some(&[1, 3, -1, -1])).is_err());
         assert!(square_size("input_image", Some(&[1, 3, 512, 1024])).is_err());
         assert!(square_size("input_image", None).is_err());
+    }
+
+    /// The app unloads the model after a quiet minute and loads it again for the next
+    /// photo. Needs the model: `cargo test --release -p headshot-core -- --ignored`.
+    #[test]
+    #[ignore = "needs the model in models/"]
+    fn the_model_loads_and_runs_again_after_being_unloaded() {
+        let model = default_model_path();
+        let photo = Photo::from_fn(320, 400, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        for round in 1..=3 {
+            let mut segmenter =
+                Segmenter::new(&model).unwrap_or_else(|e| panic!("load {round}: {e}"));
+            let mask = segmenter
+                .segment(&photo)
+                .unwrap_or_else(|e| panic!("run {round}: {e}"));
+            assert_eq!(mask.dimensions(), photo.dimensions());
+            eprintln!(
+                "round {round}: ran on the {}",
+                segmenter.device().describe()
+            );
+        }
     }
 }
