@@ -283,6 +283,58 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - Still to do: check the Windows .exe shows its icon, then publish the draft release made by the `v0.1.0` tag.
   - Later: Mac signing and notarisation with a Developer ID Application certificate (made by the Apple account's Account Holder) and an App Store Connect API key, as repository secrets.
 
+### Round two (asked for on 2026-12-04)
+
+Four improvements, built in this order on the `enhancements` branch, one commit each, merged into `main` when reviewed. The preview comes first because the touch-up brushes need zoom to work precisely.
+
+- [ ] **10. A sharp preview that shows its zoom.**
+  - Why it looks blurry today:
+    - The preview is rendered 800 pixels across, then stretched to fit the panel. On a Retina screen the panel is about 1,400 real pixels wide.
+    - It's drawn from a copy of the photo reduced to 1,280 pixels, so a tight crop of a large photo is enlarged before it's even drawn.
+    - So the blur is partly real, and nothing says how big the picture is shown.
+  - Plan:
+    - **Real pixels:** render the preview at the size it's shown, in screen pixels, up to the preset's own size. Above 100% it's enlarged with sharp, square pixels (no smoothing), so hair edges can be inspected.
+    - **Full detail:** the worker loads the selected photo at full size, with its cached mask. The reduced copy is still used for drafts while dragging, so moving stays smooth. Only one full-size photo is held at a time.
+    - **Zoom controls:** a bar above the preview with Fit, 100% and 200% buttons, - and +, and a readout such as "Fit (68%)". Here 100% means one exported pixel to one screen pixel, so on a Retina screen a 1000-pixel picture is shown 500 points wide. Keyboard: Cmd+0 for Fit, Cmd+1 for 100%, Cmd+plus and Cmd+minus.
+    - **Panning:** zoomed in past Fit, scroll pans the view and pinch zooms it. Dragging still moves the person, and the Size slider still resizes them; at Fit, scroll and pinch resize as now. The hint under "Position" says which applies.
+  - Tests: the zoom readout and buttons; Fit keeps the whole picture visible; at 100% the drawn size in screen pixels equals the preset size; zoomed in, scrolling pans rather than resizing.
+
+- [ ] **11. Export sizes you can see.**
+  - "Extra sizes" exists, but only as a text field inside Export options, so it's easy to miss.
+  - Plan:
+    - The side panel's Export section lists the sizes as tick boxes: the preset's own size always, plus common sizes (2000, 600, 400, 300 and 150 on the long edge) and any others typed in.
+    - Each shows its real width and height for the current preset (for example "300 x 400" for a portrait preset).
+    - An "Other size…" field adds a custom size to the list. The setting is still `extra_sizes` in `settings.json`, so the CLI's `--size` is unchanged.
+    - The summary line and "Export all (N)" count the files that will be written.
+  - Tests: ticking a size adds it to the settings and the file count; a custom size is validated as now.
+
+- [ ] **12. Smaller PNGs.**
+  - TinyPNG's big saving (2 MB to 500 KB on one headshot) comes from reducing the picture to at most 256 colours, with dithering so gradients don't band. A lossless squeeze alone usually saves 10 to 30%.
+  - Plan: an export option "PNG size", with three choices:
+    - **Standard:** as now.
+    - **Smaller:** lossless. Every pixel is unchanged; the file is recompressed harder, for example with `oxipng`.
+    - **Smallest:** fewer colours, like TinyPNG, then the lossless squeeze.
+  - The CLI gets `--png standard|smaller|smallest`.
+  - Libraries must be MIT-compatible, and the Windows build must keep working. `libimagequant`, which TinyPNG and pngquant are built on, is GPL, so it's out; the candidates are MIT or Apache-licensed quantisers.
+  - Before choosing the defaults, measure on the test photos: file size, time per image, and how it looks on a contact sheet at 100% (gradients, hair, skin). Lossy compression must not show banding on the gradient presets.
+  - Tests: Smaller decodes to exactly the same pixels; Smallest has at most 256 colours and stays close to the original (an average error limit); transparency survives in circle presets.
+
+- [ ] **13. Touch-up brushes.** For stray hair, a bit of background the model kept, or something it cut away by mistake.
+  - **Tools:** a "Touch up" mode for the selected photo, with:
+    - an Erase brush and a Restore brush, each with a size and a softness
+    - "Remove piece": click a stray island, such as a blob of background or a detached strand, and it goes in one click
+    - Undo and Redo (Cmd+Z, Shift+Cmd+Z), and "Clear touch-ups"
+  - **What you see:** in touch-up mode, what's been removed shows as the original photo, dimmed and tinted, so it's clear what Restore would bring back.
+  - **How edits are kept:**
+    - Edits are strokes in the photo's own pixel coordinates, not pixels on the preview. So they apply at full resolution, to every preset and size, and undo just replays the list.
+    - They're saved per photo in the app's data folder, beside `presets.json`, identified like the mask cache (path, size and modified time). They survive restarts, and the CLI applies them too.
+  - **Framing:** it stays still while painting. When touch-up mode ends, the photo is measured again, so erasing a blob above the head can correct the framing.
+  - **Core functions:** applying strokes to a mask, and removing the connected piece under a point.
+  - Tests:
+    - core: erasing lowers the mask only inside the brush; restoring raises it; a soft brush fades; removing a piece clears that island and nothing else; strokes replay the same at different mask sizes
+    - UI: painting changes the preview, undo brings it back, edits survive reloading
+    - end to end: touch-ups reach the exported file
+
 ## After the milestones
 
 ### GPU inference (2026-12-04)
