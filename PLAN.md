@@ -271,11 +271,17 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - The app opened from the unzipped release with a valid signature.
   - Windows release builds are windowed programs, with no console window behind them.
   - `.github/workflows/release.yml`: pushing a `v*` tag builds both downloads, each with the model fetched by its pinned checksum, and puts them on a draft release with first-launch notes. Run by hand, it builds them as artifacts only.
-  - Still to do:
-    - Create the repo and push.
-    - Run the workflows. The Windows build has only ever been checked with clippy.
-    - Publish the first release.
-  - Later: Mac signing and notarisation with a Developer ID Application certificate (made by the Apple account's Account Holder) and an App Store Connect API key, as repository secrets; an app icon.
+  - On GitHub:
+    - The first cloud build passed on macOS and Windows: formatting, clippy, every test and a release build. It was the first time the Windows build was compiled and tested for real rather than only checked with clippy, and nothing needed fixing.
+    - A hand-started release run built both zips. The Windows one (436 MB) holds `Headshot Studio.exe`, `DirectML.dll` (ONNX Runtime's GPU library for Windows, which the build links), `LICENSE` and `models/`. The Mac one holds the bundle described above.
+    - GitHub warned that the actions ran on Node 20, so they were moved to their current versions, which run on Node 24.
+  - App icon (chosen from five concepts): a person half on the grey-and-white checkerboard that stands for a removed background and half on brand blue, with a before-and-after slider between them.
+    - `assets/icon.svg` is the source. `scripts/make-icons.sh` renders it with Chrome into committed files, so builds need no SVG renderer: `icon-mac.png` (1024px on Apple's grid, with margin and shadow), `icon-square.png` (256px) and `icon.ico` (16 to 256px).
+    - Mac: `package-mac.sh` makes `AppIcon.icns` with `sips` and `iconutil` and names it in `Info.plist`. Finder showed it on the rebuilt app.
+    - Windows: `crates/app/build.rs` builds `icon.ico`, the product name and the copyright into the .exe with the `winresource` crate (MIT). It needs Microsoft's resource compiler, so it runs only when building on Windows; checking the Windows build from a Mac skips it.
+    - The running window gets the icon from a PNG built into the program (the Mac one on a Mac, the square one elsewhere). A test checks it decodes as a square with transparent corners.
+  - Still to do: check the Windows .exe shows its icon, then publish the draft release made by the `v0.1.0` tag.
+  - Later: Mac signing and notarisation with a Developer ID Application certificate (made by the Apple account's Account Holder) and an App Store Connect API key, as repository secrets.
 
 ## After the milestones
 

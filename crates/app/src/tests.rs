@@ -54,6 +54,19 @@ fn studio_without_model(dir: &Path) -> Harness<'static, Studio> {
 }
 
 #[test]
+fn the_window_icon_is_a_square_image_with_transparent_corners() {
+    let icon = window_icon().expect("the built-in icon should decode");
+    assert_eq!(icon.width, icon.height);
+    assert!(icon.width >= 256, "too small for the Dock: {}", icon.width);
+    let alpha = |x: u32, y: u32| icon.rgba[((y * icon.width + x) * 4 + 3) as usize];
+    let last = icon.width - 1;
+    for (x, y) in [(0, 0), (last, 0), (0, last), (last, last)] {
+        assert_eq!(alpha(x, y), 0, "corner ({x}, {y}) should be transparent");
+    }
+    assert_eq!(alpha(icon.width / 2, icon.height / 2), 255);
+}
+
+#[test]
 fn starts_with_seeded_presets_and_explains_a_missing_model() {
     let dir = temp_dir("start");
     let mut harness = studio_without_model(&dir);

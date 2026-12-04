@@ -12,6 +12,9 @@ headshot-core.workspace = true
 eframe.workspace = true
 rfd.workspace = true
 
+[build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 image.workspace = true
 egui_kittest.workspace = true

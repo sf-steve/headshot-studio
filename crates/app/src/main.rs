@@ -33,13 +33,37 @@ const UNLOAD_MODEL_AFTER: Duration = Duration::from_secs(60);
 /// Thumbnails rendered per frame, so a preset change doesn't stall the window.
 const THUMBS_PER_FRAME: usize = 4;
 
+/// The icon in the Dock or taskbar while the app runs, built into the program (rendered
+/// from `assets/icon.svg` by `scripts/make-icons.sh`). The Mac app bundle and the Windows
+/// .exe also carry it as files, for Finder and Explorer.
+#[cfg(target_os = "macos")]
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-mac.png");
+#[cfg(not(target_os = "macos"))]
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-square.png");
+
+/// The window icon, or none if it can't be read (the app still opens, with the system's
+/// generic icon).
+fn window_icon() -> Option<egui::IconData> {
+    match eframe::icon_data::from_png_bytes(ICON_PNG) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            eprintln!("could not read the app icon: {err}");
+            None
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Headshot Studio")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([900.0, 560.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Headshot Studio")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
