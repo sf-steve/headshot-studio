@@ -11,9 +11,9 @@ use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
 };
 use headshot_core::{
-    Backdrop, Device, Look, MaskCache, Note, Nudge, OutputNames, PHOTO_EXTENSIONS, Preset,
-    PresetLibrary, Quality, Reduced, Source, default_model_path, is_photo, photos_in, render,
-    scaled_size,
+    Backdrop, Background, Color, Device, FramingTargets, Look, MaskCache, Note, Nudge, OutputNames,
+    PHOTO_EXTENSIONS, PatternFit, Preset, PresetLibrary, Quality, Reduced, Source,
+    default_model_path, is_photo, photos_in, render, scaled_size,
 };
 use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
 
@@ -109,6 +109,19 @@ enum ExportState {
     },
 }
 
+/// The preset being edited. Changes go straight into the library, so the preview and
+/// thumbnails show them; this holds what's needed to undo them.
+struct Editor {
+    /// The preset as it was, put back by Cancel. `None` for a new preset, which Cancel
+    /// removes again.
+    original: Option<Preset>,
+    /// The preset selected before a new one was made, to go back to on Cancel.
+    previous: usize,
+    /// The last image background, so switching to a colour and back keeps the image.
+    last_image: Option<Background>,
+    error: Option<String>,
+}
+
 struct Studio {
     worker: Sender<Request>,
     replies: Receiver<Reply>,
@@ -121,6 +134,9 @@ struct Studio {
     /// The selected preset's background, loaded; an error if its pattern won't load.
     backdrop: Result<Backdrop, String>,
     transparent: bool,
+    editor: Option<Editor>,
+    /// "Delete" was pressed and is waiting for confirmation.
+    confirm_delete: bool,
 
     items: Vec<Item>,
     selected: Option<usize>,
@@ -156,6 +172,8 @@ impl Studio {
             preset: 0,
             backdrop: Err("no preset".into()),
             transparent: false,
+            editor: None,
+            confirm_delete: false,
             items: Vec::new(),
             selected: None,
             preview: None,
@@ -225,6 +243,178 @@ impl Studio {
         for item in &mut self.items {
             item.thumb_dirty = true;
         }
+    }
+
+    // ----- editing presets -----
+
+    /// Opens the editor on the selected preset.
+    fn edit_preset(&mut self) {
+        if let Some(preset) = self.current_preset().cloned() {
+            self.editor = Some(Editor {
+                last_image: matches!(preset.background, Background::Pattern { .. })
+                    .then(|| preset.background.clone()),
+                original: Some(preset),
+                previous: self.preset,
+                error: None,
+            });
+        }
+    }
+
+    /// Adds `preset` after the selected one and opens the editor on it. It's only kept
+    /// if the editor saves it.
+    fn add_preset(&mut self, preset: Preset) {
+        let previous = self.preset;
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        let index = (previous + 1).min(library.presets.len());
+        library.presets.insert(index, preset);
+        self.preset = index;
+        self.editor = Some(Editor {
+            original: None,
+            previous,
+            last_image: None,
+            error: None,
+        });
+        self.load_backdrop();
+    }
+
+    fn new_preset(&mut self) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        self.add_preset(Preset {
+            name: library.unused_name("New preset"),
+            width: 1000,
+            height: 1000,
+            background: Background::Solid {
+                color: Color([0x33, 0x3a, 0x44]),
+            },
+            framing: FramingTargets::default(),
+            circle: false,
+        });
+    }
+
+    fn duplicate_preset(&mut self) {
+        let (Some(library), Some(current)) = (&self.library, self.current_preset()) else {
+            return;
+        };
+        let mut copy = current.clone();
+        copy.name = library.unused_name(&format!("{} copy", current.name));
+        self.add_preset(copy);
+    }
+
+    /// Replaces the selected preset with an edited version and redraws what changed.
+    fn update_preset(&mut self, preset: Preset) {
+        let Some(current) = self
+            .library
+            .as_mut()
+            .and_then(|l| l.presets.get_mut(self.preset))
+        else {
+            return;
+        };
+        let background_changed = current.background != preset.background;
+        let looks_changed = Preset {
+            name: current.name.clone(),
+            ..preset.clone()
+        } != *current;
+        *current = preset;
+        if background_changed {
+            self.load_backdrop();
+        } else if looks_changed {
+            self.look_changed();
+        }
+        if looks_changed {
+            // Draw drafts while a slider or colour is being dragged.
+            self.moving = true;
+        }
+    }
+
+    /// Gives the preset being edited an image background, copying the image in beside
+    /// the presets file.
+    fn set_background_image(&mut self, source: &Path) {
+        let (Some(library), Some(current)) = (&self.library, self.current_preset()) else {
+            return;
+        };
+        match library.import_background(source) {
+            Ok(image) => {
+                let fit = match current.background {
+                    Background::Pattern { fit, .. } => fit,
+                    _ => PatternFit::Cover,
+                };
+                let mut preset = current.clone();
+                preset.background = Background::Pattern { image, fit };
+                if let Some(editor) = &mut self.editor {
+                    editor.last_image = Some(preset.background.clone());
+                    editor.error = None;
+                }
+                self.update_preset(preset);
+            }
+            Err(error) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(format!("That image can't be used: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Checks the name and writes the presets file. The editor stays open if either fails.
+    fn save_preset(&mut self) {
+        let (Some(library), Some(editor)) = (&mut self.library, &mut self.editor) else {
+            return;
+        };
+        let Some(preset) = library.presets.get_mut(self.preset) else {
+            return;
+        };
+        preset.name = preset.name.trim().to_owned();
+        if let Some(problem) = library.name_problem(&library.presets[self.preset].name, self.preset)
+        {
+            editor.error = Some(problem.to_owned());
+            return;
+        }
+        match library.save() {
+            Ok(()) => self.editor = None,
+            Err(error) => editor.error = Some(format!("Couldn't save the presets: {error}")),
+        }
+    }
+
+    /// Puts the preset back as it was, or removes a new one.
+    fn cancel_preset(&mut self) {
+        let (Some(library), Some(editor)) = (&mut self.library, self.editor.take()) else {
+            return;
+        };
+        match editor.original {
+            Some(original) => {
+                if let Some(preset) = library.presets.get_mut(self.preset) {
+                    *preset = original;
+                }
+            }
+            None => {
+                if self.preset < library.presets.len() {
+                    library.presets.remove(self.preset);
+                }
+                self.preset = editor.previous.min(library.presets.len().saturating_sub(1));
+            }
+        }
+        self.load_backdrop();
+    }
+
+    /// Removes the selected preset and saves. The last preset can't be removed.
+    fn delete_preset(&mut self) {
+        self.confirm_delete = false;
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        if library.presets.len() < 2 || self.preset >= library.presets.len() {
+            return;
+        }
+        library.presets.remove(self.preset);
+        self.preset = self.preset.min(library.presets.len() - 1);
+        self.presets_error = library
+            .save()
+            .err()
+            .map(|error| format!("Couldn't save the presets: {error}"));
+        self.load_backdrop();
     }
 
     // ----- photos -----
@@ -547,6 +737,10 @@ impl Studio {
         }
         ui.separator();
 
+        if self.editor.is_some() {
+            self.editor_section(ui);
+            return;
+        }
         self.photos_section(ui);
         ui.separator();
         self.look_section(ui);
@@ -633,7 +827,50 @@ impl Studio {
         }
         if selected != self.preset {
             self.preset = selected;
+            self.confirm_delete = false;
             self.load_backdrop();
+        }
+        let has_preset = self.current_preset().is_some();
+        let can_delete = self.library.as_ref().is_some_and(|l| l.presets.len() > 1);
+        if self.confirm_delete {
+            let name = self.current_preset().map_or("", |p| p.name.as_str());
+            ui.label(format!("Delete \"{name}\" for good?"));
+            ui.horizontal(|ui| {
+                if ui.button("Delete it").clicked() {
+                    self.delete_preset();
+                }
+                if ui.button("Keep it").clicked() {
+                    self.confirm_delete = false;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(has_preset, egui::Button::new("Edit"))
+                    .clicked()
+                {
+                    self.edit_preset();
+                }
+                if ui
+                    .add_enabled(self.library.is_some(), egui::Button::new("New"))
+                    .clicked()
+                {
+                    self.new_preset();
+                }
+                if ui
+                    .add_enabled(has_preset, egui::Button::new("Duplicate"))
+                    .clicked()
+                {
+                    self.duplicate_preset();
+                }
+                if ui
+                    .add_enabled(can_delete, egui::Button::new("Delete"))
+                    .on_disabled_hover_text("The last preset can't be deleted.")
+                    .clicked()
+                {
+                    self.confirm_delete = true;
+                }
+            });
         }
         if let Some(error) = &self.presets_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -660,6 +897,166 @@ impl Studio {
                 )
                 .wrap(),
             );
+        }
+    }
+
+    fn editor_section(&mut self, ui: &mut egui::Ui) {
+        let Some(current) = self.current_preset() else {
+            self.editor = None;
+            return;
+        };
+        let mut preset = current.clone();
+        let is_new = self.editor.as_ref().is_some_and(|e| e.original.is_none());
+        ui.strong(if is_new { "New preset" } else { "Edit preset" });
+        ui.small("The preview shows your changes as you make them.");
+        ui.add_space(4.0);
+
+        labelled(ui, "Name", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut preset.name).desired_width(180.0))
+        });
+        labelled(ui, "Width", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut preset.width)
+                    .range(64..=8000)
+                    .suffix(" px"),
+            )
+        });
+        labelled(ui, "Height", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut preset.height)
+                    .range(64..=8000)
+                    .suffix(" px"),
+            )
+        });
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut preset.circle, false, "Rectangle");
+            ui.radio_value(&mut preset.circle, true, "Circle");
+        });
+
+        ui.add_space(6.0);
+        ui.strong("Background");
+        let mut pick_image = false;
+        self.background_fields(ui, &mut preset.background, &mut pick_image);
+
+        ui.add_space(6.0);
+        ui.strong("Framing");
+        let percent = |value: f64, _| format!("{:.0}%", value * 100.0);
+        ui.add(
+            egui::Slider::new(&mut preset.framing.top_margin, 0.0..=0.4)
+                .custom_formatter(percent)
+                .text("Space above head"),
+        );
+        ui.add(
+            egui::Slider::new(&mut preset.framing.head_size, 0.15..=0.6)
+                .custom_formatter(percent)
+                .text("Head size"),
+        );
+        ui.small("Both as a share of the picture's height. Head size runs from the top of the head to the neck.");
+
+        if Some(&preset) != self.current_preset() {
+            self.update_preset(preset);
+        }
+        if pick_image
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Images", &PHOTO_EXTENSIONS)
+                .pick_file()
+        {
+            self.set_background_image(&path);
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                self.save_preset();
+            }
+            if ui.button("Cancel").clicked() {
+                self.cancel_preset();
+            }
+        });
+        if let Some(error) = self.editor.as_ref().and_then(|e| e.error.as_ref()) {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        } else if let Err(error) = &self.backdrop {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Background: {error}"));
+        }
+    }
+
+    /// The fields for one background. Choosing "Image" without an image yet asks for one
+    /// (through `pick_image`, as the file dialog has to wait until the fields are drawn).
+    fn background_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        background: &mut Background,
+        pick_image: &mut bool,
+    ) {
+        #[derive(PartialEq, Clone, Copy)]
+        enum Kind {
+            Colour,
+            Gradient,
+            Image,
+        }
+        let kind = match background {
+            Background::Solid { .. } => Kind::Colour,
+            Background::Gradient { .. } => Kind::Gradient,
+            Background::Pattern { .. } => Kind::Image,
+        };
+        let mut chosen = kind;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut chosen, Kind::Colour, "Colour");
+            ui.radio_value(&mut chosen, Kind::Gradient, "Gradient");
+            ui.radio_value(&mut chosen, Kind::Image, "Image");
+        });
+        if chosen != kind {
+            if let (Background::Pattern { .. }, Some(editor)) = (&background, &mut self.editor) {
+                editor.last_image = Some(background.clone());
+            }
+            // Carry the colour across, so switching back and forth loses little.
+            let colour = match background {
+                Background::Solid { color } => *color,
+                Background::Gradient { from, .. } => *from,
+                Background::Pattern { .. } => Color([0x33, 0x3a, 0x44]),
+            };
+            match chosen {
+                Kind::Colour => *background = Background::Solid { color: colour },
+                Kind::Gradient => {
+                    *background = Background::Gradient {
+                        from: colour,
+                        to: lighter(colour),
+                        angle: 180.0,
+                    }
+                }
+                Kind::Image => match self.editor.as_ref().and_then(|e| e.last_image.clone()) {
+                    Some(image) => *background = image,
+                    None => *pick_image = true,
+                },
+            }
+        }
+
+        match background {
+            Background::Solid { color } => {
+                colour_field(ui, "Colour", color);
+            }
+            Background::Gradient { from, to, angle } => {
+                colour_field(ui, "From", from);
+                colour_field(ui, "To", to);
+                ui.add(
+                    egui::Slider::new(angle, 0.0..=360.0)
+                        .step_by(5.0)
+                        .text("Angle (degrees)"),
+                );
+                ui.small("180 runs top to bottom, 90 left to right.");
+            }
+            Background::Pattern { image, fit } => {
+                ui.horizontal(|ui| {
+                    ui.label(file_name(image));
+                    if ui.button("Choose another…").clicked() {
+                        *pick_image = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(fit, PatternFit::Cover, "Fill the picture");
+                    ui.radio_value(fit, PatternFit::Tile, "Repeat");
+                });
+            }
         }
     }
 
@@ -950,6 +1347,65 @@ fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
             painter.rect_filled(cell, 0.0, Color32::from_gray(175));
         }
     }
+}
+
+/// A label with a control beside it, linked so screen readers (and the UI tests) can
+/// find the control by the label's text.
+fn labelled(
+    ui: &mut egui::Ui,
+    text: &str,
+    control: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let label = ui.label(text);
+        control(ui).labelled_by(label.id)
+    })
+    .inner
+}
+
+/// A colour button and a hex field (brand colours usually come as hex codes). Returns
+/// true if the colour changed.
+fn colour_field(ui: &mut egui::Ui, text: &str, colour: &mut Color) -> bool {
+    ui.horizontal(|ui| {
+        let label = ui.label(text);
+        let mut changed = false;
+        let mut rgb = colour.0;
+        if ui
+            .color_edit_button_srgb(&mut rgb)
+            .labelled_by(label.id)
+            .changed()
+        {
+            *colour = Color(rgb);
+            changed = true;
+        }
+        // The text being typed is kept between frames, as it isn't a colour until it's
+        // finished; once the field loses focus it shows the colour again.
+        let id = label.id.with("hex");
+        let mut hex = ui
+            .data_mut(|d| d.get_temp::<String>(id))
+            .unwrap_or_else(|| colour.to_string());
+        let response = ui
+            .add(egui::TextEdit::singleline(&mut hex).desired_width(70.0))
+            .labelled_by(label.id);
+        if response.changed()
+            && let Ok(typed) = hex.parse::<Color>()
+            && typed != *colour
+        {
+            *colour = typed;
+            changed = true;
+        }
+        if !response.has_focus() {
+            hex = colour.to_string();
+        }
+        ui.data_mut(|d| d.insert_temp(id, hex));
+        changed
+    })
+    .inner
+}
+
+/// A paler version of `colour`, as the other end of a new gradient.
+fn lighter(colour: Color) -> Color {
+    Color(colour.0.map(|c| c + (255 - c) / 2))
 }
 
 fn file_name(path: &Path) -> String {

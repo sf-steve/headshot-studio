@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Pos2, Vec2, pos2, vec2};
+use eframe::egui::{self, Pos2, Vec2, accesskit::Role, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -100,6 +100,214 @@ fn adds_each_photo_once_skips_other_files_and_lists_failures() {
     harness.get_by_label("broken.jpg");
     harness.get_by_label_contains("Failed:");
     harness.get_by_label("This photo couldn't be opened.");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Clicks the button (or radio button) with this text, then lets the UI settle.
+fn click(harness: &mut Harness<'_, Studio>, text: &str) {
+    harness.get_by_label(text).click();
+    harness.run_steps(3);
+}
+
+/// Replaces the text in the text field labelled `label`.
+fn retype(harness: &mut Harness<'_, Studio>, label: &str, text: &str) {
+    let field = harness.get_by_role_and_label(Role::TextInput, label);
+    field.focus();
+    harness.run_steps(1);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    harness.run_steps(3);
+}
+
+fn preset_names(harness: &Harness<'_, Studio>) -> Vec<String> {
+    let library = harness.state().library.as_ref().unwrap();
+    library.presets.iter().map(|p| p.name.clone()).collect()
+}
+
+fn names_on_disk(dir: &Path) -> Vec<String> {
+    let library = PresetLibrary::load(&dir.join("presets.json")).unwrap();
+    library.presets.into_iter().map(|p| p.name).collect()
+}
+
+#[test]
+fn editing_a_preset_shows_at_once_and_cancel_puts_it_back() {
+    let dir = temp_dir("edit-cancel");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+
+    click(&mut harness, "Edit");
+    assert!(harness.state().editor.is_some());
+    harness.get_by_label("Edit preset");
+    // Photos and export are hidden while editing.
+    assert!(harness.query_by_label("Add photos…").is_none());
+
+    click(&mut harness, "Circle");
+    click(&mut harness, "Gradient");
+    retype(&mut harness, "To", "#ff8800");
+    let preset = harness.state().current_preset().unwrap().clone();
+    assert!(preset.circle, "the change applies straight away");
+    assert!(
+        matches!(preset.background, Background::Gradient { to, .. } if to == Color([0xff, 0x88, 0x00])),
+        "typed colour should be used: {:?}",
+        preset.background
+    );
+    assert!(matches!(
+        harness.state().backdrop,
+        Ok(Backdrop::Gradient { .. })
+    ));
+
+    click(&mut harness, "Cancel");
+    assert!(harness.state().editor.is_none());
+    let preset = harness.state().current_preset().unwrap();
+    assert!(!preset.circle);
+    assert!(matches!(preset.background, Background::Solid { .. }));
+    assert!(matches!(harness.state().backdrop, Ok(Backdrop::Solid(_))));
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn saved_changes_reach_the_presets_file() {
+    let dir = temp_dir("edit-save");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+
+    click(&mut harness, "Edit");
+    retype(&mut harness, "Name", "  Brand blue ");
+    click(&mut harness, "Circle");
+    click(&mut harness, "Save");
+    assert!(harness.state().editor.is_none());
+
+    let saved = PresetLibrary::load(&dir.join("presets.json")).unwrap();
+    let brand = saved
+        .find("Brand blue")
+        .expect("renamed, with spaces trimmed");
+    assert!(brand.circle);
+    assert_eq!(saved.presets.len(), 4);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn new_and_duplicated_presets_need_their_own_name_and_cancel_removes_them() {
+    let dir = temp_dir("edit-new");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    let before = preset_names(&harness);
+
+    click(&mut harness, "New");
+    harness.get_by_label("New preset");
+    assert_eq!(preset_names(&harness).len(), before.len() + 1);
+    click(&mut harness, "Cancel");
+    assert_eq!(preset_names(&harness), before);
+    assert_eq!(
+        harness.state().preset,
+        0,
+        "back to the preset selected before"
+    );
+
+    // A copy of Navy, renamed to clash with another preset: refused until renamed.
+    click(&mut harness, "Duplicate");
+    assert_eq!(harness.state().current_preset().unwrap().name, "Navy copy");
+    retype(&mut harness, "Name", "navy CIRCLE");
+    click(&mut harness, "Save");
+    assert!(
+        harness.state().editor.is_some(),
+        "a clashing name must not save"
+    );
+    harness.get_by_label("Another preset already has this name.");
+    assert_eq!(names_on_disk(&dir), before, "nothing written yet");
+
+    retype(&mut harness, "Name", "Navy wide");
+    click(&mut harness, "Save");
+    assert!(harness.state().editor.is_none());
+    let saved = names_on_disk(&dir);
+    assert_eq!(saved.len(), before.len() + 1);
+    assert_eq!(
+        saved[1], "Navy wide",
+        "a copy goes right after its original"
+    );
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn delete_asks_first_and_keeps_the_last_preset() {
+    let dir = temp_dir("delete");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+
+    click(&mut harness, "Delete");
+    click(&mut harness, "Keep it");
+    assert_eq!(preset_names(&harness).len(), 4);
+
+    for remaining in (1..4).rev() {
+        click(&mut harness, "Delete");
+        click(&mut harness, "Delete it");
+        assert_eq!(names_on_disk(&dir).len(), remaining);
+    }
+    // One left: Delete is greyed out, so clicking it does nothing.
+    click(&mut harness, "Delete");
+    assert!(!harness.state().confirm_delete);
+    assert_eq!(preset_names(&harness).len(), 1);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_image_background_is_copied_beside_the_presets_and_drawn() {
+    let dir = temp_dir("image");
+    let source = dir.join("downloads");
+    std::fs::create_dir_all(&source).unwrap();
+    let red = image::RgbImage::from_pixel(30, 20, image::Rgb([210, 20, 20]));
+    red.save(source.join("brand wall.png")).unwrap();
+    std::fs::write(source.join("broken.png"), b"not an image").unwrap();
+
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    click(&mut harness, "Edit");
+    harness
+        .state_mut()
+        .set_background_image(&source.join("broken.png"));
+    harness.run_steps(2);
+    harness.get_by_label_contains("That image can't be used");
+
+    // What "Image" and "Choose another…" do after the file dialog.
+    harness
+        .state_mut()
+        .set_background_image(&source.join("brand wall.png"));
+    harness.run_steps(3);
+    let Backdrop::Pattern { image, fit } = harness.state().backdrop.clone().unwrap() else {
+        panic!("expected an image backdrop");
+    };
+    assert_eq!(image.get_pixel(0, 0).0, [210, 20, 20]);
+    assert_eq!(fit, PatternFit::Cover, "a new image fills the picture");
+
+    // Switching to a colour and back brings the image back without asking again.
+    click(&mut harness, "Colour");
+    click(&mut harness, "Image");
+    assert!(matches!(
+        harness.state().backdrop,
+        Ok(Backdrop::Pattern { .. })
+    ));
+    click(&mut harness, "Repeat");
+    click(&mut harness, "Save");
+
+    // The original can go; the presets keep their own copy.
+    std::fs::remove_dir_all(&source).unwrap();
+    let saved = PresetLibrary::load(&dir.join("presets.json")).unwrap();
+    let navy = saved.find("Navy").unwrap();
+    assert_eq!(
+        navy.background,
+        Background::Pattern {
+            image: PathBuf::from("backgrounds/brand wall.png"),
+            fit: PatternFit::Tile,
+        }
+    );
+    assert!(Backdrop::from_background(&navy.background, saved.base_dir()).is_ok());
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -227,6 +435,32 @@ fn drive_a_batch_session_end_to_end() {
     assert_eq!(files, exportable);
     harness.get_by_label_contains(&format!("Saved {exportable} PNGs"));
     shot(&mut harness, "3-exported");
+
+    // Edit the preset: the preview follows at once. Then put it back.
+    click(&mut harness, "Edit");
+    click(&mut harness, "Gradient");
+    click(&mut harness, "Circle");
+    harness.run_steps(4);
+    assert!(!harness.state().preview_dirty);
+    shot(&mut harness, "4-editing");
+
+    // An image background, scaled to fill the picture: wide stripes, so the cover crop
+    // shows.
+    let stripes = scratch.join("stripes.png");
+    image::RgbImage::from_fn(900, 300, |x, _| {
+        let band = (x / 60) % 2 == 0;
+        image::Rgb(if band { [40, 90, 160] } else { [230, 200, 60] })
+    })
+    .save(&stripes)
+    .unwrap();
+    harness.state_mut().set_background_image(&stripes);
+    harness.run_steps(4);
+    assert!(matches!(
+        harness.state().backdrop,
+        Ok(Backdrop::Pattern { .. })
+    ));
+    shot(&mut harness, "5-image-background");
+    click(&mut harness, "Cancel");
 
     // With nothing left to do, the model is unloaded to give its memory back.
     wait_until(

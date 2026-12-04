@@ -11,6 +11,7 @@ eframe.workspace = true
 rfd.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 egui_kittest.workspace = true
 
 [lints]

@@ -1884,6 +1884,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "headshot-core",
+ "image",
  "rfd",
 ]
 

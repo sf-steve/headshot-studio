@@ -6,7 +6,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 
 ## Layout
 
-- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
+- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs: loading, saving, name checks, copying background images into `backgrounds/`), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
 - `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [512|portrait|lite]`. The 512 model (BiRefNet 512x512, fp16) is the default, then portrait, then lite, whichever is present first; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.

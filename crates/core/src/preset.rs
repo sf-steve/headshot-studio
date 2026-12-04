@@ -133,6 +133,103 @@ impl PresetLibrary {
             .iter()
             .find(|preset| preset.name.eq_ignore_ascii_case(name))
     }
+
+    /// Writes the presets back to the file. It's written beside the file first and then
+    /// moved over it, so a crash part-way can't leave a half-written file.
+    pub fn save(&self) -> Result<()> {
+        let json = serde_json::to_string_pretty(&PresetFile {
+            presets: self.presets.clone(),
+        })
+        .map_err(|source| Error::Presets {
+            path: self.path.clone(),
+            source,
+        })?;
+        let temporary = self.path.with_extension("json.saving");
+        std::fs::write(&temporary, json + "\n").map_err(|source| Error::Io {
+            path: temporary.clone(),
+            source,
+        })?;
+        std::fs::rename(&temporary, &self.path).map_err(|source| Error::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    /// Why `name` can't be used for the preset at `index`, if it can't. Names are
+    /// compared ignoring case, as the command line finds presets that way.
+    pub fn name_problem(&self, name: &str, index: usize) -> Option<&'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Some("Give the preset a name.");
+        }
+        let taken = self
+            .presets
+            .iter()
+            .enumerate()
+            .any(|(i, other)| i != index && other.name.trim().eq_ignore_ascii_case(name));
+        taken.then_some("Another preset already has this name.")
+    }
+
+    /// `base`, or `base 2`, `base 3`… : the first that no preset uses yet.
+    pub fn unused_name(&self, base: &str) -> String {
+        let free = |name: &str| self.find(name).is_none();
+        if free(base) {
+            return base.to_owned();
+        }
+        (2..)
+            .map(|n| format!("{base} {n}"))
+            .find(|name| free(name))
+            .unwrap_or_default()
+    }
+
+    /// Copies an image into the `backgrounds` folder beside the presets file and returns
+    /// its path relative to the file, ready for a `Background::Pattern`. Copying keeps
+    /// presets working when the original moves, and lets them be shared. An image already
+    /// there with the same name and contents is reused; a different one keeps its place
+    /// and the new one gets a numbered name.
+    pub fn import_background(&self, source: &Path) -> Result<PathBuf> {
+        crate::load(source)?; // refuse anything that isn't a readable image
+        let bytes = std::fs::read(source).map_err(|e| Error::Io {
+            path: source.to_owned(),
+            source: e,
+        })?;
+        let folder = self.base_dir().join(BACKGROUNDS);
+        std::fs::create_dir_all(&folder).map_err(|source| Error::Io {
+            path: folder.clone(),
+            source,
+        })?;
+        let name = free_file_name(&folder, source, &bytes);
+        let target = folder.join(&name);
+        if !target.exists() {
+            std::fs::write(&target, &bytes).map_err(|source| Error::Io {
+                path: target.clone(),
+                source,
+            })?;
+        }
+        Ok(Path::new(BACKGROUNDS).join(name))
+    }
+}
+
+/// Folder beside the presets file that holds background images.
+const BACKGROUNDS: &str = "backgrounds";
+
+/// A name in `folder` for `source`'s file: its own name if that's free or already holds
+/// these exact bytes, otherwise `name-2.png`, `name-3.png` and so on.
+fn free_file_name(folder: &Path, source: &Path, bytes: &[u8]) -> String {
+    let stem = source
+        .file_stem()
+        .map_or_else(|| "background".into(), |s| s.to_string_lossy().into_owned());
+    let extension = source
+        .extension()
+        .map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
+    let usable = |name: &str| {
+        let path = folder.join(name);
+        !path.exists() || std::fs::read(&path).is_ok_and(|existing| existing == bytes)
+    };
+    std::iter::once(format!("{stem}{extension}"))
+        .chain((2..).map(|n| format!("{stem}-{n}{extension}")))
+        .find(|name| usable(name))
+        .unwrap_or_default()
 }
 
 /// Placeholder brand presets, one of each background type.
@@ -264,6 +361,89 @@ mod tests {
     fn a_bad_colour_is_an_error_not_a_default() {
         let json = r#"{ "presets": [ { "name": "A", "background": { "type": "solid", "color": "navy" } } ] }"#;
         assert!(serde_json::from_str::<PresetFile>(json).is_err());
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("headshot-presets-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saved_presets_load_back_the_same() {
+        let dir = temp_dir("save");
+        let path = dir.join("presets.json");
+        let mut library = PresetLibrary::load_or_seed(&path).unwrap();
+        library.presets[0].name = "Renamed".into();
+        library.presets[0].circle = true;
+        library.presets.remove(1);
+        library.save().unwrap();
+
+        let reloaded = PresetLibrary::load(&path).unwrap();
+        assert_eq!(reloaded.presets, library.presets);
+        assert!(!dir.join("presets.json.saving").exists(), "no leftovers");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_must_be_filled_in_and_unique_ignoring_case() {
+        let library = PresetLibrary {
+            path: PathBuf::from("presets.json"),
+            presets: seed_presets(),
+        };
+        // The preset at index 0 is "Navy".
+        assert_eq!(
+            library.name_problem("Navy", 0),
+            None,
+            "keeping its own name"
+        );
+        assert_eq!(library.name_problem("Brand", 0), None);
+        assert!(library.name_problem("  ", 0).is_some());
+        assert!(library.name_problem("navy circle", 0).is_some());
+        assert!(library.name_problem(" NAVY ", 1).is_some());
+
+        assert_eq!(library.unused_name("Brand"), "Brand");
+        assert_eq!(library.unused_name("Navy"), "Navy 2");
+    }
+
+    #[test]
+    fn imported_backgrounds_are_copied_in_and_never_overwrite_another() {
+        let dir = temp_dir("import");
+        let library = PresetLibrary {
+            path: dir.join("presets.json"),
+            presets: Vec::new(),
+        };
+        let (first, second) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let red = image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0]));
+        let blue = image::RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 200]));
+        red.save(first.join("brand.png")).unwrap();
+        blue.save(second.join("brand.png")).unwrap();
+
+        let a = library.import_background(&first.join("brand.png")).unwrap();
+        assert_eq!(a, Path::new("backgrounds/brand.png"));
+        // The same image again is reused, not copied twice.
+        assert_eq!(
+            library.import_background(&first.join("brand.png")).unwrap(),
+            a
+        );
+        // A different image with the same name gets its own name.
+        let b = library
+            .import_background(&second.join("brand.png"))
+            .unwrap();
+        assert_eq!(b, Path::new("backgrounds/brand-2.png"));
+
+        let load = |p: &Path| crate::load(&library.base_dir().join(p)).unwrap();
+        assert_eq!(load(&a).get_pixel(0, 0)[0], 200);
+        assert_eq!(load(&b).get_pixel(0, 0)[2], 200);
+
+        // Something that isn't an image is refused.
+        std::fs::write(dir.join("notes.png"), b"not an image").unwrap();
+        assert!(library.import_background(&dir.join("notes.png")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

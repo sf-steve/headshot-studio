@@ -86,7 +86,7 @@ A JSON file in the app's config directory, seeded with placeholder brand presets
 - framing defaults: head-top margin and head size
 - optional circular crop
 
-Presets are edited in a text editor, not in the UI (YAGNI).
+Presets were first edited only in a text editor. From milestone 6 the app has a preset editor, and from milestone 8 presets can be shared as a file (both asked for on 2026-12-04).
 
 ## Milestones
 
@@ -182,6 +182,50 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Not yet run, because the repository has no GitHub remote.
     - The model isn't included: put it in a `models` folder next to the programs.
 
+- [x] **6. Preset editor and image backgrounds.**
+  - "New", "Duplicate", "Edit" and "Delete" in the Look section. Editing swaps the left panel for the preset's fields, and the preview and thumbnails follow every change. "Save" writes `presets.json`; "Cancel" puts the preset back as it was.
+  - Fields:
+    - name (must be filled in and unique)
+    - width and height
+    - shape: rectangle or circle
+    - background: colour, gradient (two colours and an angle), or image
+    - framing: space above the head and head size
+  - An image background is any JPEG or PNG, shown "Repeated" (tiled) or "Filling the canvas" (cover). The file is copied into a `backgrounds` folder beside `presets.json`, so presets never point into someone's Downloads folder and can be shared later. Images with the same name but different contents get a new name rather than overwriting.
+  - `presets.json` is written to a temporary file and then renamed, so a crash can't leave half a file. In the file, the existing `"pattern"` type stays as it is, so old files still load.
+  - Core work, with tests:
+    - `PresetLibrary::save` round-trips
+    - name checks
+    - copying an image in and avoiding a clash
+  - UI tests: create, edit, cancel, save and reload a preset, checking the preview changes.
+
+  **Results (2026-12-04):**
+  - The Look section has Edit, New, Duplicate and Delete:
+    - New starts from a plain dark colour.
+    - Duplicate copies the selected preset as "<name> copy", placed right after it.
+    - Delete asks first, and the last preset can't be deleted.
+  - While editing, the left panel shows only the editor. Changes apply to the preview and thumbnails as they're made, drawn as quick drafts while a slider or colour is being dragged.
+  - Colours have a picker and a hex field. Switching between colour, gradient and image carries the colour across and remembers the last image, so trying a colour doesn't lose a chosen image.
+  - A newly chosen image fills the picture; "Repeat" tiles it instead.
+  - Names are trimmed and must be unique ignoring case. A clash keeps the editor open with "Another preset already has this name." and writes nothing.
+  - Core: `PresetLibrary::save`, `name_problem`, `unused_name` and `import_background`. The last refuses files that aren't images, reuses an identical file, and names a different file with the same name `brand-2.png`.
+  - Five new UI tests drive the editor through its labels: cancel, save to disk, new and duplicate with a name clash, delete, and image backgrounds. The end-to-end session now also edits the preset with the real model and screenshots it with a gradient and with an image.
+  - Not done: images left behind when an edit is cancelled, or by a deleted preset, stay in `backgrounds`. They're small, and removing files a colleague's shared preset might use felt riskier than keeping them.
+- [ ] **7. Export options.** Remembered between runs in `settings.json` beside `presets.json`:
+  - Format: PNG, or JPEG with a quality slider (default 90). JPEG has no transparency, so circle crops and transparent exports are filled with a chosen colour (white by default).
+  - Several presets at once: tick the presets to export with, defaulting to the one on screen. Each photo keeps its own position in every preset, since positions are relative to the canvas.
+  - Extra sizes: besides the preset's own size, any number of extra sizes given as a long edge in pixels (such as 2000 for print or 200 for an avatar). Each is rendered at that size, not scaled down from another export.
+  - File naming: a pattern built from `{photo}`, `{preset}` and `{size}`, default `{photo}-{preset}`. Extra sizes add `-{size}` when the pattern doesn't contain `{size}`. There's an option to put each preset in its own folder. Name clashes still get `-2`, `-3`.
+  - "Export this photo…" asks for a file name when there's one output and a folder otherwise.
+  - Core work, with tests:
+    - working out the list of files a batch will write, as a pure function
+    - JPEG encoding with the fill
+  - The CLI gets matching `--format`, `--quality`, `--size`, `--name` and repeatable `--preset` options, so real exports can be checked from the command line.
+- [ ] **8. Sharing presets.**
+  - "Export presets…" writes one `.zip` holding `presets.json` and the background images it uses.
+  - "Import presets…" adds a colleague's zip. A preset with the same name as one already there replaces it, after a confirmation that lists which ones. Its images are copied into `backgrounds`, renamed if they'd clash.
+  - Import reads only `presets.json` and the image files the presets name, using bare file names, so a crafted zip can't write anywhere else. It checks everything before changing anything.
+  - Tests: export then import round-trips; replacing by name; a clashing image is renamed; a zip with a path such as `../x` is refused.
+
 ## After the milestones
 
 ### GPU inference (2026-12-04)
@@ -263,5 +307,4 @@ Collect 10 to 15 real headshots, including some awkward ones: curly or flyaway h
 ## Non-goals
 
 - Code signing, notarisation, installers, auto-update
-- A preset editor UI
 - Generative or AI background "replacement": the person's pixels are never redrawn
