@@ -2,6 +2,7 @@
 /models/*.onnx
 /test-photos/
 /out/
+/masks/
 .DS_Store
 .idea/
 .claude/settings.local.json

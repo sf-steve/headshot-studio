@@ -59,13 +59,18 @@ Auto-centring comes from the mask itself, not from face detection:
 
 - **Main subject:** keep only the largest connected region of the mask, so stray blobs don't pull the centre off. This does not split people who touch: the milestone 1 group photo came out as one merged region. Group photos are therefore treated as one subject and centred as a whole, which is acceptable since this app is for individual headshots.
 - **Top of head:** the first mask row above an alpha threshold.
-- **Horizontal centre:** the centroid of the mask in its top band (roughly the head region).
-- **Scale:** fit so the top of the head sits at the preset's margin, and the head is a preset size relative to the canvas.
+- **Neck:** scanning down, the silhouette widens over the head, narrows into the neck, then widens past the head at the shoulders. The neck is the narrowest row in between. On the test photos, real necks measured 72 to 78% of the head's widest row, because collars, ears and hair widen the silhouette there.
+- **Horizontal centre:** the centroid of the mask between the top of the head and the neck.
+- **Scale (decided in milestone 2):** by **head height**, from the top of the head to the neck, so the head is the preset's `head_size` fraction of the canvas height. Head width, hair included, is the fallback when there's no neck or the top is cut off. It's converted using a median width-to-height ratio of 0.93 (range 0.80 to 1.00 on the test photos).
+  - Compared on the test set, head height gave the most even face sizes. Head width was thrown by hairstyles (slicked-back hair came out about 16% too large). Shoulder width varied most with pose and clothing, so it was dropped.
+  - Head height's weak spot is a high collar, which pushes the detected neck down and makes the face slightly small.
 
-Two known weak spots:
+Edge cases, each reported as a note for the user to check:
 
-- **Hair:** head-band width is inflated by voluminous or curly hair, which would make those people come out smaller. Start with head-band width, but also measure shoulder width (the widest band below the head) and compare the two on the test set. Keep whichever gives more consistent results.
-- **Head cropped at the top:** if the mask touches the top edge, the top of the head is unknown. Drop the top-margin rule for that photo, scale from width alone, and flag it in the UI so the user checks it.
+- **No neck** (long hair over the shoulders, a high collar): the head's widest row is guessed and the scale comes from head width. This looked right on the long-hair test photo, but it's the least reliable path. If real photos are often wrong here, that's the case for a face detector.
+- **Head cropped at the top:** the neck is placed where it would normally be, the scale comes from width, and the photo's cut edge is kept above the canvas so the head never looks flat-topped.
+- **Body would float:** if the photo's bottom edge would land above the canvas bottom (a tight crop), the person is moved down. If the photo is also cut at the top, the person is enlarged instead, since that's the only way to hide both edges.
+- **Several people** (several heads side by side in the head band) and **side cut** (the photo's side edge cuts through the person inside the canvas) are flagged but not corrected.
 
 The user can then nudge the result: drag on the preview to move it and scroll to scale, plus sliders for precise values. Add a proper face detector only if this proves unreliable on real photos.
 
@@ -97,11 +102,19 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - Masks line up on portrait and landscape photos. Hair edges on a plain background are clean at full resolution.
   - `ort`'s default device policy turns on CoreML on macOS. With it, the model took about 10 minutes to load and 35s per photo. `Segmenter` now forces CPU.
   - A group photo comes out as one merged region, and so does a person hugging two dogs. "Keep the largest region" therefore won't isolate a single person in those photos (see framing).
-- [ ] **2. Compose, framing and presets (CLI only).**
+- [x] **2. Compose, framing and presets (CLI only).**
   - Implement `compose` with the three background types, mask-based framing and the circular crop. Load presets.
   - Add `headshot compose photo.jpg --preset <name> -o out.png` and run it across the test set.
   - Add unit tests for `compose` and the framing maths using synthetic masks: a plain head shape, a wide-hair shape, a head cropped at the top, and two people.
   - Compare head width against shoulder width here.
+
+  **Results (2026-12-04):**
+  - `headshot compose` supports `--scale-by`, `--transparent`, nudges (`--nudge-x`, `--nudge-y`, `--zoom`) and `--mask-cache <dir>`. The cache reuses saved masks, so re-framing nine photos takes about 1.5s instead of a minute. `headshot presets` lists the presets and where the file lives.
+  - Presets are seeded on first run at `~/Library/Application Support/Headshot-Studio/presets.json`, with a generated `patterns/dots.png`. The placeholders are Navy, Sunrise (gradient), Dots (pattern) and Navy circle.
+  - A dev tool makes contact sheets: `cargo run --release -p headshot-cli --example contact_sheet -- out.png <columns> <cell> <images...>`.
+  - All five ordinary solo portraits found a neck and framed consistently. The long-hair portrait fell back to width and still looked right.
+  - The spacesuit, dog and group photos are framed oddly but flagged, which is acceptable for a headshot tool.
+  - Open question: on a tight crop, the person is moved down and the head sits low. The alternative is to enlarge them instead. To revisit with real photos.
 - [ ] **3. The app.** An eframe window:
   - open an image and run `segment` on a background thread
   - pick a preset

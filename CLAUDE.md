@@ -6,7 +6,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 
 ## Layout
 
-- `crates/core` (`headshot-core`): all image work: `load`, `Segmenter::segment`, `cutout`, and later framing, `compose` and presets. No UI dependencies.
+- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, and `PresetLibrary` (preset.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
 - `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [lite|portrait]`.
@@ -39,8 +39,11 @@ cargo test --workspace
 Use the CLI on real photos and look at the resulting PNGs:
 
 ```sh
-cargo run --release -p headshot-cli -- cutout <photos...> --out-dir out --mask
+cargo run --release -p headshot-cli -- compose <photos...> --preset navy --out-dir out --mask-cache masks
+cargo run --release -p headshot-cli --example contact_sheet -- sheet.png 5 240 out/*.png
 ```
+
+`--mask-cache` saves masks the first time and reuses them after, so re-framing skips the model. Look at a contact sheet rather than one image at a time. The compose output prints each photo's measurements and any notes (`TopCropped`, `NoNeck` and so on).
 
 Real headshots stay out of the repo (`test-photos/` and `out/` are gitignored), since they show real people.
 

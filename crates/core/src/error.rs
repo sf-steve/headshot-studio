@@ -14,6 +14,18 @@ pub enum Error {
         source: image::ImageError,
     },
 
+    #[error("could not write {path}: {source}")]
+    Encode {
+        path: PathBuf,
+        source: image::ImageError,
+    },
+
+    #[error("presets file {path} is invalid: {source}")]
+    Presets {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+
     #[error("model file not found at {0}; run scripts/fetch-model.sh")]
     ModelMissing(PathBuf),
 
