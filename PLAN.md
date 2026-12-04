@@ -2,6 +2,8 @@
 
 A desktop app for stylising speaker headshots: remove the background, place the person on a branded colour, gradient or pattern, frame them consistently, and export. It is written entirely in Rust: an engine library does the inference and compositing, an egui app provides the UI, and a small CLI exposes the same engine headlessly.
 
+It's open source (MIT) at github.com/sf-steve/headshot-studio, and released for Apple Silicon Macs and 64-bit Windows as downloads on GitHub Releases (milestone 9).
+
 Built with Claude Code. Correctness comes from the compiler, strict lints, tests and checking real output images, rather than from reading the Rust by eye. The CLI exists partly so the engine can be run on real photos and its output images checked.
 
 ## Stack
@@ -255,6 +257,25 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Five core tests: a round trip with images, replacing in place, an image clash, eight kinds of bad file (none of which write anything), and the name rule.
     - Two UI tests: one person edits and shares, another imports, first declining and then replacing; and a file that isn't shared presets.
     - The end-to-end session shares and re-imports and screenshots the confirmation. That screenshot caught the three buttons overflowing the panel, so Share and Import now have their own row.
+- [ ] **9. Public repository and releases (2026-12-04).**
+  - Before the first push, the commits were given a GitHub noreply address as author. Personal notes for Claude live in a gitignored `CLAUDE.local.md`.
+  - MIT licence, README with download and first-launch steps, licence and repository fields in every `Cargo.toml`.
+  - `scripts/package-mac.sh` builds `dist/Headshot Studio.app` and zips it (417 MB, mostly the model). The bundle holds:
+    - the program in `Contents/MacOS`
+    - the GPU library in `Contents/Frameworks`, found through a third search path
+    - the model in `Contents/Resources/models`, which `default_model_path` now checks
+    - an `Info.plist` with a minimum of macOS 13.4, which the GPU library needs
+    - an ad hoc signature, so a downloaded copy is "unidentified developer" (Open Anyway) rather than "damaged"
+  - Checked:
+    - The command-line tool, run from inside a copy of the bundle outside the repo, loaded the model from `Resources` and ran on the GPU.
+    - The app opened from the unzipped release with a valid signature.
+  - Windows release builds are windowed programs, with no console window behind them.
+  - `.github/workflows/release.yml`: pushing a `v*` tag builds both downloads, each with the model fetched by its pinned checksum, and puts them on a draft release with first-launch notes. Run by hand, it builds them as artifacts only.
+  - Still to do:
+    - Create the repo and push.
+    - Run the workflows. The Windows build has only ever been checked with clippy.
+    - Publish the first release.
+  - Later: Mac signing and notarisation with a Developer ID Application certificate (made by the Apple account's Account Holder) and an App Store Connect API key, as repository secrets; an app icon.
 
 ## After the milestones
 
@@ -336,5 +357,6 @@ Collect 10 to 15 real headshots, including some awkward ones: curly or flyaway h
 
 ## Non-goals
 
-- Code signing, notarisation, installers, auto-update
+- Installers and auto-update: a zip on GitHub Releases is enough
+- Code signing and notarisation, for now. The release workflow can sign later with a Developer ID certificate.
 - Generative or AI background "replacement": the person's pixels are never redrawn

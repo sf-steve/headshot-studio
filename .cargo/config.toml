@@ -1,8 +1,10 @@
 # ONNX Runtime's WebGPU support on macOS lives in libwebgpu_dawn.dylib, which `ort` copies
-# next to the programs it builds. Let programs find it beside themselves, and one folder
-# up for tests and examples (which are built in target/<profile>/deps and /examples).
+# next to the programs it builds. Let programs find it beside themselves, one folder up
+# for tests and examples (which are built in target/<profile>/deps and /examples), and in
+# Contents/Frameworks inside the app bundle (scripts/package-mac.sh).
 [target.'cfg(target_os = "macos")']
 rustflags = [
   "-C", "link-arg=-Wl,-rpath,@executable_path",
   "-C", "link-arg=-Wl,-rpath,@executable_path/..",
+  "-C", "link-arg=-Wl,-rpath,@executable_path/../Frameworks",
 ]

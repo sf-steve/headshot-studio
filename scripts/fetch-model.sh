@@ -43,7 +43,11 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 dest="$root/models/$name.onnx"
 mkdir -p "$root/models"
 
-verify() { [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$sha256" ]; }
+# shasum on macOS, sha256sum on Linux and in Git Bash on Windows.
+sha256_of() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+verify() { [ "$(sha256_of "$1")" = "$sha256" ]; }
 
 if [ -f "$dest" ] && verify "$dest"; then
   echo "Already present: $dest"

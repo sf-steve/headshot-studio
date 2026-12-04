@@ -314,7 +314,8 @@ impl Masks {
                 let started = Instant::now();
                 let loaded = Segmenter::new(&self.model_path)?;
                 eprintln!(
-                    "model loaded in {:.2}s, running on the {}",
+                    "model {} loaded in {:.2}s, running on the {}",
+                    self.model_path.display(),
                     started.elapsed().as_secs_f32(),
                     loaded.device().describe()
                 );

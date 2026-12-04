@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Builds "Headshot Studio.app" for Apple Silicon Macs, with the GPU library and the model
+# inside, and zips it for a release:
+#
+#   scripts/package-mac.sh        # -> dist/Headshot-Studio-<version>-mac.zip
+#
+# The app is signed ad hoc (no developer identity): macOS asks the person opening it to
+# allow it once, in System Settings > Privacy & Security > Open Anyway. A consistent ad hoc
+# signature matters even so: without one, a downloaded app is reported as "damaged".
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+model="models/birefnet-512-fp16.onnx"
+[ -f "$model" ] || scripts/fetch-model.sh 512
+
+cargo build --release -p headshot-studio
+
+app="dist/Headshot Studio.app"
+rm -rf dist
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/models"
+cp target/release/headshot-studio "$app/Contents/MacOS/"
+# -L: in target/ the library is a link into ort's download cache; copy the file itself.
+cp -L target/release/libwebgpu_dawn.dylib "$app/Contents/Frameworks/"
+cp "$model" "$app/Contents/Resources/models/"
+cp LICENSE "$app/Contents/Resources/"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Headshot Studio</string>
+  <key>CFBundleDisplayName</key><string>Headshot Studio</string>
+  <key>CFBundleIdentifier</key><string>io.github.sf-steve.headshot-studio</string>
+  <key>CFBundleExecutable</key><string>headshot-studio</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+  <!-- The GPU library needs 13.4 (otool -l libwebgpu_dawn.dylib, LC_BUILD_VERSION). -->
+  <key>LSMinimumSystemVersion</key><string>13.4</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+# Inside out: the library first, then the app around it.
+codesign --force --sign - "$app/Contents/Frameworks/libwebgpu_dawn.dylib"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+
+zip="dist/Headshot-Studio-$version-mac.zip"
+ditto -c -k --keepParent "$app" "$zip"
+echo "Built $zip ($(du -h "$zip" | cut -f1))"

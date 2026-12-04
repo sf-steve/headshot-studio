@@ -10,7 +10,8 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
 - `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [512|portrait|lite]`. The 512 model (BiRefNet 512x512, fp16) is the default, then portrait, then lite, whichever is present first; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
-- `.github/workflows/build.yml`: checks, tests and builds on macOS and Windows. Not yet run, because there's no GitHub remote.
+- `.github/workflows/build.yml`: checks, tests and builds on macOS and Windows on every push. `release.yml`: a `v*` tag builds the Mac app (`scripts/package-mac.sh`) and the Windows zip, both with the model, onto a draft GitHub Release.
+- The repository is public: keep real photos and personal details out of committed files. Personal notes for Claude live in the gitignored `CLAUDE.local.md`.
 
 ## Toolchain
 

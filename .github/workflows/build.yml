@@ -1,7 +1,7 @@
-# Checks, tests and builds Headshot Studio on macOS and Windows. Each run keeps the
-# programs as a downloadable artifact. The model isn't included (it's 973 MB): put
-# birefnet-portrait.onnx (or the smaller birefnet-lite.onnx) in a `models` folder next to
-# the programs (see scripts/fetch-model.sh for the download addresses).
+# Checks, tests and builds Headshot Studio on macOS and Windows on every push. Each run
+# keeps the programs as a downloadable artifact, without the model: put it in a `models`
+# folder beside them (scripts/fetch-model.sh). Ready-to-use downloads with the model
+# packed in come from release.yml.
 name: build
 
 on:

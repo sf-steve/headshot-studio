@@ -33,7 +33,8 @@ fn square_size(input_name: &str, shape: Option<&[i64]>) -> Result<u32> {
 ///
 /// 1. the file named by the `HEADSHOT_MODEL` environment variable;
 /// 2. a `models` folder next to the program, for a copy of the app that has been moved
-///    out of this repository, such as a Windows build;
+///    out of this repository, such as a Windows build, or in a Mac app bundle's
+///    `Contents/Resources`;
 /// 3. the repository's own `models` folder, where `scripts/fetch-model.sh` puts it.
 ///
 /// In each folder the 512 model is preferred: its masks are close to the portrait
@@ -42,11 +43,16 @@ fn square_size(input_name: &str, shape: Option<&[i64]>) -> Result<u32> {
 /// for the 512 model, so the error says where to fetch it to.
 pub fn default_model_path() -> PathBuf {
     let from_env = std::env::var_os("HEADSHOT_MODEL").map(PathBuf::from);
-    let beside_program = std::env::current_exe()
+    let program_dir = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join("models")));
+        .and_then(|exe| Some(exe.parent()?.to_owned()));
+    // Beside the program (Windows, or a copied build), then in a Mac app bundle's
+    // Contents/Resources (the program is in Contents/MacOS).
+    let beside_program = program_dir
+        .iter()
+        .flat_map(|dir| [dir.join("models"), dir.join("../Resources/models")]);
     let in_repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let folders = beside_program.into_iter().chain([in_repository.clone()]);
+    let folders = beside_program.chain([in_repository.clone()]);
     let in_folders = folders.flat_map(|dir| MODEL_FILES.map(|file| dir.join(file)));
     first_existing(
         from_env.into_iter().chain(in_folders),

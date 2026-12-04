@@ -1,0 +1,102 @@
+# Builds the Mac and Windows downloads and puts them on a draft GitHub Release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Then check the draft on the repository's Releases page and publish it. Run it by hand
+# (Actions > release > Run workflow) to build the downloads as artifacts without making a
+# release. The model is fetched from Hugging Face with its pinned checksum and packed in;
+# it never goes into git.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: model-${{ hashFiles('scripts/fetch-model.sh') }}
+      - run: scripts/fetch-model.sh 512
+      - run: scripts/package-mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/*.zip
+          compression-level: 0 # already zipped
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: model-${{ hashFiles('scripts/fetch-model.sh') }}
+      - run: scripts/fetch-model.sh 512
+      - run: cargo build --release -p headshot-studio
+      - name: Package
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          folder="dist/Headshot Studio"
+          mkdir -p "$folder/models"
+          cp target/release/headshot-studio.exe "$folder/Headshot Studio.exe"
+          # ONNX Runtime's libraries, if the build linked them dynamically.
+          cp target/release/*.dll "$folder/" 2>/dev/null || true
+          cp models/birefnet-512-fp16.onnx "$folder/models/"
+          cp LICENSE "$folder/"
+          (cd dist && 7z a -tzip -mx=1 "Headshot-Studio-$version-windows.zip" "Headshot Studio")
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloads
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Download
+
+          - **Mac** (Apple Silicon, macOS 13.4 or later): `Headshot-Studio-…-mac.zip`. Unzip it and move **Headshot Studio** to Applications.
+          - **Windows** (64-bit Windows 10 or 11): `Headshot-Studio-…-windows.zip`. Unzip it and run **Headshot Studio.exe** from the unzipped folder. Keep the `models` folder beside it.
+
+          ## The first time you open it
+
+          The app isn't signed by a registered developer, so your computer asks before opening it the first time.
+
+          - **Mac:** open it once and choose **Done** in the warning. Then go to **System Settings > Privacy & Security**, scroll down, click **Open Anyway** next to Headshot Studio, and confirm.
+          - **Windows:** when SmartScreen says it protected your PC, click **More info**, then **Run anyway**.
+
+          After that it opens normally.
+          NOTES
+          gh release create "$TAG" downloads/*.zip \
+            --repo "${{ github.repository }}" \
+            --draft --title "Headshot Studio $TAG" --notes-file notes.md

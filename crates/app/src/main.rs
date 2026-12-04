@@ -1,6 +1,10 @@
 //! Headshot Studio's window: add photos, pick a preset, adjust each one, export them all.
 //! All image work happens in `headshot-core`; this file is wiring and controls.
 
+// On Windows, a release build is a windowed program; without this a console window
+// would open behind it. Debug builds keep the console, for error output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod worker;
 
 use std::path::{Path, PathBuf};
