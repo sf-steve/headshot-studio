@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Downloads a BiRefNet ONNX export (MIT licence) into models/.
 #
-#   scripts/fetch-model.sh            # lite (default, ~224 MB)
-#   scripts/fetch-model.sh portrait   # portrait-tuned full model (~973 MB)
+#   scripts/fetch-model.sh            # portrait-tuned full model (default, ~973 MB)
+#   scripts/fetch-model.sh lite       # smaller, faster lite model (~224 MB)
 #
 # Revisions and checksums are pinned so a changed upstream file is caught.
 set -euo pipefail
 
-variant="${1:-lite}"
+variant="${1:-portrait}"
 case "$variant" in
   lite)
     repo="onnx-community/BiRefNet_lite-ONNX"

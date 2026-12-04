@@ -172,10 +172,10 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Where they differ, portrait is right every time. Lite dropped an arm behind a shuttle model, kept a dark table, left a red patch of background next to a dog, and punched holes in a helmet.
     - Hair is about equal; portrait's edges are slightly softer.
 
-    Lite stays the default for now; `HEADSHOT_MODEL=<path>` (or the CLI's `--model`) picks portrait. Since masks are cached, the extra 5s is paid once per photo.
+    Since masks are cached, the extra 5s is paid once per photo, so **portrait became the default** after milestone 5. Lite is used if it's the only model present; `HEADSHOT_MODEL=<path>` (or the CLI's `--model`) picks either.
   - **Edge cleaning:** hair didn't look rough, but light backgrounds left a pale outline around dark hair on dark presets (clearest on curly hair against a white studio wall). `refine.rs` now cleans the colour of half-transparent pixels with blur fusion (Forte and Pitié, "Approximate Fast Foreground Colour Estimation", ICIP 2021). The pale outline is gone and a blue tint on stray hairs from a blue backdrop is reduced. Only edge pixels change (about 1% of the canvas); opaque ones are untouched.
     - Cost: about 40ms per 1000px picture. Export always cleans. The preview skips cleaning while the photo is moving and redraws in full when it stops (`Quality::Draft` and `Quality::Final`).
-  - **Model lookup:** `default_model_path` now tries, in order, `HEADSHOT_MODEL`, then `models/birefnet-lite.onnx` next to the program, then the repository's `models/`. A copied or Windows build can carry its model with it.
+  - **Model lookup:** `default_model_path` now tries, in order, `HEADSHOT_MODEL`, then a `models` folder next to the program, then the repository's `models/` (portrait first in each, then lite). A copied or Windows build can carry its model with it.
   - **Fix:** the mask cache now includes the model in its key. Before this, switching models would have reused the other model's masks.
   - **Windows:** the workspace type-checks and passes clippy for `x86_64-pc-windows-msvc` from this Mac (`rustup target add x86_64-pc-windows-msvc`, then `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`). Linking a Windows program on a Mac needs Microsoft's C runtime and SDK, so `.github/workflows/build.yml` does the real build:
     - On macOS and Windows it runs fmt, clippy and the tests, builds release, and keeps the programs as a download.

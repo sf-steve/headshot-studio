@@ -9,7 +9,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 - `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
-- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [lite|portrait]`. Lite is the default; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
+- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [portrait|lite]`. Portrait is the default, with lite used when it's the only one present; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
 - `.github/workflows/build.yml`: checks, tests and builds on macOS and Windows. Not yet run, because there's no GitHub remote.
 
 ## Toolchain

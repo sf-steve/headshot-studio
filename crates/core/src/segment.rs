@@ -16,29 +16,30 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// The model to use when none is given. The first of these that exists:
 ///
-/// 1. the file named by the `HEADSHOT_MODEL` environment variable (to try the portrait
-///    model in the app, say);
-/// 2. `models/birefnet-lite.onnx` next to the program, for a copy of the app that has
-///    been moved out of this repository, such as a Windows build;
-/// 3. the repository's own `models/birefnet-lite.onnx`, where `scripts/fetch-model.sh`
-///    puts it.
+/// 1. the file named by the `HEADSHOT_MODEL` environment variable;
+/// 2. a `models` folder next to the program, for a copy of the app that has been moved
+///    out of this repository, such as a Windows build;
+/// 3. the repository's own `models` folder, where `scripts/fetch-model.sh` puts it.
 ///
-/// If none exists, the repository path, so the error says where to fetch the model to.
+/// In each folder the portrait model is preferred, as it makes fewer large mistakes,
+/// with the smaller lite model as the fallback. If nothing exists, the repository's
+/// portrait path, so the error says where to fetch the model to.
 pub fn default_model_path() -> PathBuf {
     let from_env = std::env::var_os("HEADSHOT_MODEL").map(PathBuf::from);
     let beside_program = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join("models").join(MODEL_FILE)));
-    let in_repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models")
-        .join(MODEL_FILE);
+        .and_then(|exe| Some(exe.parent()?.join("models")));
+    let in_repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let folders = beside_program.into_iter().chain([in_repository.clone()]);
+    let in_folders = folders.flat_map(|dir| MODEL_FILES.map(|file| dir.join(file)));
     first_existing(
-        [from_env, beside_program].into_iter().flatten(),
-        in_repository,
+        from_env.into_iter().chain(in_folders),
+        in_repository.join(MODEL_FILES[0]),
     )
 }
 
-const MODEL_FILE: &str = "birefnet-lite.onnx";
+/// Model files in order of preference.
+const MODEL_FILES: [&str; 2] = ["birefnet-portrait.onnx", "birefnet-lite.onnx"];
 
 fn first_existing(candidates: impl IntoIterator<Item = PathBuf>, fallback: PathBuf) -> PathBuf {
     candidates
