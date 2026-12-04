@@ -47,6 +47,7 @@ fn studio_without_model(dir: &Path) -> Harness<'static, Studio> {
                 dir.join("no-model.onnx"),
                 Some(dir.join("presets.json")),
                 None,
+                Duration::from_secs(60),
             )
         })
 }
@@ -135,10 +136,12 @@ fn drive_a_batch_session_end_to_end() {
                 default_model_path(),
                 Some(presets.clone()),
                 Some(MaskCache::new(cache.clone(), &default_model_path())),
+                // Short, so the session can check the model is unloaded when idle.
+                Duration::from_secs(2),
             )
         });
     wait_until(&mut harness, "the model", Duration::from_secs(60), |s| {
-        matches!(s.model, ModelState::Ready(_))
+        matches!(s.model, ModelState::Ready(_) | ModelState::Resting)
     });
 
     // Add the folder: the same call "Add folder…" and drag-and-drop make.
@@ -224,6 +227,15 @@ fn drive_a_batch_session_end_to_end() {
     assert_eq!(files, exportable);
     harness.get_by_label_contains(&format!("Saved {exportable} PNGs"));
     shot(&mut harness, "3-exported");
+
+    // With nothing left to do, the model is unloaded to give its memory back.
+    wait_until(
+        &mut harness,
+        "the model to be unloaded",
+        Duration::from_secs(10),
+        |s| matches!(s.model, ModelState::Resting),
+    );
+    harness.get_by_label_contains("Model unloaded to save memory");
     drop(harness);
     std::fs::remove_dir_all(&scratch).unwrap();
 }

@@ -95,7 +95,7 @@ struct InputOutput {
 
 #[derive(Args)]
 struct Engine {
-    /// ONNX model to use. Defaults to the portrait model in models/ (lite if that's missing).
+    /// ONNX model to use. Defaults to the first of the 512, portrait and lite models in models/.
     #[arg(long)]
     model: Option<PathBuf>,
 

@@ -9,7 +9,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 - `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), and the batch helpers `photos_in`, `OutputNames` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
-- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [portrait|lite]`. Portrait is the default, with lite used when it's the only one present; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
+- `models/`: ONNX model files, gitignored. Fetch with `scripts/fetch-model.sh [512|portrait|lite]`. The 512 model (BiRefNet 512x512, fp16) is the default, then portrait, then lite, whichever is present first; set `HEADSHOT_MODEL=<path>` (app or CLI) or pass `--model` (CLI) to use another. A build moved elsewhere looks in `models/` next to the program.
 - `.github/workflows/build.yml`: checks, tests and builds on macOS and Windows. Not yet run, because there's no GitHub remote.
 
 ## Toolchain
@@ -62,10 +62,12 @@ Real headshots stay out of the repo (`test-photos/` and `out/` are gitignored), 
 
 BiRefNet via ONNX Runtime (`ort` 2.0 release candidate; its API moves between RCs, so check the source in `~/.cargo/registry` rather than older docs).
 
-- Input `[1, 3, 1024, 1024]`: bilinear resize to 1024x1024 (aspect ratio is squashed), scale to 0..1, then ImageNet mean/std.
-- Output `[1, 1, 1024, 1024]` logits: apply a sigmoid, then resize back to the photo's own size.
+- Input `input_image`, `[1, 3, S, S]` where S is 512 (the default model) or 1024 (portrait, lite): bilinear resize to SxS (aspect ratio is squashed), scale to 0..1, then ImageNet mean/std.
+- Output `[1, 1, S, S]` logits: apply a sigmoid, then resize back to the photo's own size.
 - `Segmenter` sets `AutoDevicePolicy::PreferCPU` on purpose. `ort`'s default turns on CoreML on macOS, which made loading take about 10 minutes and each photo about 35s. Milestone 5 measured CoreML's other options too (PLAN.md); none beat the CPU. Don't change it without measuring.
 - On macOS it registers WebGPU itself (about twice as fast as the CPU), with BiRefNet's 50 large `Split` layers pinned to the CPU and the storage-buffer cache off. Both are needed; see PLAN.md, "GPU inference". If the GPU fails it falls back to the CPU. `HEADSHOT_DEVICE=cpu` forces the CPU, for comparisons.
 - The WebGPU build of ONNX Runtime needs `libwebgpu_dawn.dylib` beside each program. `ort` copies it, and `.cargo/config.toml` sets the search path. A "Library not loaded: @rpath/libwebgpu_dawn.dylib" error means that path is missing, for example when a program is copied without the library.
 - The mask cache key includes the model, so masks from different models never mix.
+- Memory: the target is a peak under 4 GB (colleagues use 8 to 16 GB MacBook Airs). `open` turns off ONNX Runtime's CPU memory arena and memory patterns. With the arena on, memory grew to 13 GB and was never given back. The app's worker unloads the model after 60 idle seconds. With the 512 default the app peaks at about 2.3 GB; the 1024 models peak at 7 to 8 GB because of BiRefNet's decoder (PLAN.md, "Memory"). Measure memory with `/usr/bin/time -l` ("peak memory footprint") or `footprint <pid>`, not only speed. Time the program itself, not `cargo run` or `cargo test`, which only measures cargo. A test binary run directly needs `DYLD_LIBRARY_PATH=target/release`, set inside the time limit wrapper as macOS strips it from `/usr/bin/time`.
+- S comes from the model. The `Segmenter` refuses anything that isn't a square BiRefNet export: MODNet, tried for memory, gave wrong masks on the GPU with no error. Check a new model's GPU masks against its CPU masks (`HEADSHOT_DEVICE=cpu`) before trusting it.
 - Run anything that does inference with `--release`, or at least give long runs a timeout. A first run that's slow is a bug to investigate, not something to wait out.

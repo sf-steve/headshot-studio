@@ -172,7 +172,7 @@ Each milestone ends in something runnable. Work through them in order and adjust
     - Where they differ, portrait is right every time. Lite dropped an arm behind a shuttle model, kept a dark table, left a red patch of background next to a dog, and punched holes in a helmet.
     - Hair is about equal; portrait's edges are slightly softer.
 
-    Since masks are cached, the extra 5s is paid once per photo, so **portrait became the default** after milestone 5. Lite is used if it's the only model present; `HEADSHOT_MODEL=<path>` (or the CLI's `--model`) picks either.
+    Since masks are cached, the extra 5s is paid once per photo, so **portrait became the default** after milestone 5. (Later replaced by the 512 model for memory; see "Memory".) Lite is used if it's the only model present; `HEADSHOT_MODEL=<path>` (or the CLI's `--model`) picks either.
   - **Edge cleaning:** hair didn't look rough, but light backgrounds left a pale outline around dark hair on dark presets (clearest on curly hair against a white studio wall). `refine.rs` now cleans the colour of half-transparent pixels with blur fusion (Forte and Pitié, "Approximate Fast Foreground Colour Estimation", ICIP 2021). The pale outline is gone and a blue tint on stray hairs from a blue backdrop is reduced. Only edge pixels change (about 1% of the canvas); opaque ones are untouched.
     - Cost: about 40ms per 1000px picture. Export always cleans. The preview skips cleaning while the photo is moving and redraws in full when it stops (`Quality::Draft` and `Quality::Final`).
   - **Model lookup:** `default_model_path` now tries, in order, `HEADSHOT_MODEL`, then a `models` folder next to the program, then the repository's `models/` (portrait first in each, then lite). A copied or Windows build can carry its model with it.
@@ -204,7 +204,48 @@ ONNX Runtime's **WebGPU** support, which runs on Metal on macOS, roughly halves 
 - **Not tried yet:**
   - A half-precision (fp16) model, which may be faster again on the GPU.
   - Rewriting the large `Split` layers as `Slice`s, so nothing has to come back to the CPU mid-model.
-- **Memory is the next problem:** a single run peaks at 7.5 to 14 GB, depending on model and device. Portrait peaks at 13 to 14 GB on either device, which is a lot on an 18 GB Mac. This was the same before the GPU change, so it's ONNX Runtime's working memory for BiRefNet at 1024x1024. Worth looking at its memory arena and pattern options.
+- **Memory** was the next problem; see below.
+
+### Memory (2026-12-04)
+
+**Target: a peak under 4 GB**, so colleagues' 8 to 16 GB MacBook Airs stay comfortable, and memory given back when the app is idle.
+
+**Where it went** (portrait, one process, measured with macOS's `footprint`):
+
+| | CPU | GPU |
+|---|---|---|
+| After loading | 0.9 GB | 1.1 GB |
+| After photo 1 | 8.2 GB | 6.9 GB |
+| After photo 2 | 13 GB | 8.1 GB |
+| Model dropped | 0.02 GB | 1.1 GB |
+
+- **ONNX Runtime's memory arena** kept the most any run had needed, never gave it back, and grew from photo to photo.
+- **The peak inside a run** comes from BiRefNet's decoder, which both models share. Its deformable convolutions were exported as generic gather, reshape and multiply steps, and each makes a 784 MB temporary at 1024x1024. That's why lite (0.1 GB of weights) also peaks at about 6 GB.
+
+**What changed:**
+- **The CPU arena and memory patterns are off.** Between photos, memory drops back to the model's own size: about 0.9 GB for portrait instead of 8 to 13 GB. Runs are no slower. Six photos now peak at 6.9 GB on the CPU and 7.9 GB on the GPU, against 12 to 14 GB before.
+- **The app unloads the model after 60 quiet seconds** and loads it again (2 to 3s) when a photo needs it. The app shows "Model unloaded to save memory". On the CPU that frees everything. On the GPU, about one model's worth of weights stays reserved by the GPU library, but repeated loads don't add to it.
+- **The `Segmenter` reads the input size from the model** rather than assuming 1024, so 512x512 models work.
+
+**What didn't help the peak:**
+- Prepacking off, and lower graph optimisation levels: all about 6.6 GB.
+- The fp16 versions of both models: 5.8 to 6.5 GB. It does halve the memory held between photos, and lite fp16 on the GPU is the fastest yet at 2.8s a photo.
+- The 1024 exports are fixed at 1024x1024, so they can't simply be run smaller.
+
+**Smaller models.** Three candidates were tried, all measured on the 12 test photos, with the arena and memory patterns off:
+
+| Model | Size | Peak, GPU | Peak, CPU | Per photo, GPU | Per photo, CPU | Disagrees with portrait |
+|---|---|---|---|---|---|---|
+| Portrait, 1024 | 973 MB | 6.9 to 7.9 GB | 6.6 to 6.9 GB | 6s | 11.5s | (reference) |
+| BiRefNet 512, fp16 | 473 MB | 2.1 to 2.2 GB | 1.8 GB | 1.2s | 2.8s | 0.78% of the person |
+| Lite 512, fp16 | 98 MB | 1.7 to 1.8 GB | 1.6 GB | 0.9s | 1.2s | 1.22% |
+| MODNet | 26 MB | (wrong masks) | 0.1 to 1.0 GB | | 0.4s | 2.18% |
+
+- **BiRefNet 512** ([onnx-community/BiRefNet_512x512-ONNX](https://huggingface.co/onnx-community/BiRefNet_512x512-ONNX), MIT) differs from portrait by 0.3 to 0.6% on ordinary photos, and 3.3% on the spacesuit. Hair is slightly softer at export size. No large mistakes. Its GPU and CPU masks agree to within 0.02%.
+- **Lite 512** repeats lite's mistakes: it drops the arm behind the shuttle model and keeps the dark table. Rejected.
+- **MODNet** is tiny and needs a different preparation (any size, values scaled to -1..1, a 0..1 matte out). On the CPU its edges are about three times wider, it leaves red patches near the edge on one photo, and with the dog it framed a tiny figure. On the GPU (WebGPU) its masks were simply wrong, with holes through faces, while the run reported no error. Rejected. Support for it was taken out again.
+
+**Decision: BiRefNet 512 (fp16) is the default.** The app's end-to-end test peaks at 2.3 GB, against 7 to 8 GB with portrait, and a photo takes about 1.2s instead of 6s. Portrait and lite still work if they're the only models present, or are chosen with `HEADSHOT_MODEL` or `--model`. The `Segmenter` refuses any model that isn't a square BiRefNet export ("it needs a BiRefNet export"), because the MODNet result showed that an untested model can give wrong masks without any error.
 
 ## Open questions
 

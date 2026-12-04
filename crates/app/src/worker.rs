@@ -2,7 +2,8 @@
 //! freezes. Requests are handled in the order they arrive.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use headshot_core::{
     Backdrop, Device, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter,
@@ -36,6 +37,9 @@ pub struct ExportJob {
 pub enum Reply {
     /// The model is loaded, or has moved to another device (from the GPU to the CPU).
     ModelReady(Device),
+    /// The model was unloaded after a quiet spell, to give its memory back. It loads
+    /// again by itself when a photo needs it.
+    ModelResting,
     ModelFailed(String),
     Prepared {
         path: PathBuf,
@@ -61,10 +65,12 @@ pub struct Prepared {
 }
 
 /// Starts the worker. It loads the model straight away, then handles requests in order.
+/// After `unload_after` with nothing to do, it unloads the model until it's needed again.
 pub fn spawn(
     ctx: eframe::egui::Context,
     model_path: PathBuf,
     mask_cache: Option<MaskCache>,
+    unload_after: Duration,
 ) -> (Sender<Request>, Receiver<Reply>) {
     let (request_tx, request_rx) = channel::<Request>();
     let (reply_tx, reply_rx) = channel::<Reply>();
@@ -78,29 +84,32 @@ pub fn spawn(
 
         let mut masks = Masks {
             cache: mask_cache,
-            segmenter: match Segmenter::new(&model_path) {
-                Ok(segmenter) => {
-                    send(Reply::ModelReady(segmenter.device()));
-                    Some(segmenter)
-                }
-                Err(error) => {
-                    send(Reply::ModelFailed(error.to_string()));
-                    None
-                }
-            },
+            model_path,
+            model: Model::Resting,
         };
+        match masks.segmenter() {
+            Ok(segmenter) => send(Reply::ModelReady(segmenter.device())),
+            Err(error) => send(Reply::ModelFailed(error)),
+        }
 
-        let mut device = masks.segmenter.as_ref().map(Segmenter::device);
-        for request in request_rx {
+        // What the window was last told about the model's device.
+        let mut reported = masks.device();
+        loop {
+            let request = match request_rx.recv_timeout(unload_after) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => {
+                    if masks.rest() {
+                        send(Reply::ModelResting);
+                        reported = None;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break, // the window has closed
+            };
             match request {
                 Request::Prepare(path) => {
                     let result = prepare(&path, &mut masks).map(Box::new);
                     send(Reply::Prepared { path, result });
-                    let now = masks.segmenter.as_ref().map(Segmenter::device);
-                    if let Some(moved) = now.filter(|_| now != device) {
-                        send(Reply::ModelReady(moved));
-                        device = now;
-                    }
                 }
                 Request::Export(batch) => {
                     let total = batch.jobs.len();
@@ -118,18 +127,65 @@ pub fn spawn(
                     send(Reply::ExportFinished { written, failed });
                 }
             }
+            // The model may have been loaded again, or moved from the GPU to the CPU.
+            let now = masks.device();
+            if let Some(device) = now.filter(|_| now != reported) {
+                send(Reply::ModelReady(device));
+                reported = now;
+            }
         }
     });
 
     (request_tx, reply_rx)
 }
 
+enum Model {
+    Loaded(Segmenter),
+    /// Not loaded right now; loads when needed.
+    Resting,
+    Failed(String),
+}
+
+/// Masks from the cache, or from the model, which it loads only when it's needed.
 struct Masks {
     cache: Option<MaskCache>,
-    segmenter: Option<Segmenter>,
+    model_path: PathBuf,
+    model: Model,
 }
 
 impl Masks {
+    /// The model, loading it first if it's resting.
+    fn segmenter(&mut self) -> Result<&mut Segmenter, String> {
+        if matches!(self.model, Model::Resting) {
+            self.model = match Segmenter::new(&self.model_path) {
+                Ok(segmenter) => Model::Loaded(segmenter),
+                Err(error) => Model::Failed(error.to_string()),
+            };
+        }
+        match &mut self.model {
+            Model::Loaded(segmenter) => Ok(segmenter),
+            Model::Failed(error) => Err(error.clone()),
+            Model::Resting => Err("the model isn't loaded".into()),
+        }
+    }
+
+    /// Where the model is running, if it's loaded.
+    fn device(&self) -> Option<Device> {
+        match &self.model {
+            Model::Loaded(segmenter) => Some(segmenter.device()),
+            _ => None,
+        }
+    }
+
+    /// Unloads the model to free its memory. True if it was loaded.
+    fn rest(&mut self) -> bool {
+        let loaded = matches!(self.model, Model::Loaded(_));
+        if loaded {
+            self.model = Model::Resting;
+        }
+        loaded
+    }
+
     /// The cached mask if it still fits the photo; otherwise runs the model and caches it.
     fn get(&mut self, path: &Path, photo: &Photo) -> Result<Mask, String> {
         if let Some(mask) = self.cache.as_ref().and_then(|c| c.get(path))
@@ -137,7 +193,9 @@ impl Masks {
         {
             return Ok(mask);
         }
-        let segmenter = self.segmenter.as_mut().ok_or("the model isn't available")?;
+        let segmenter = self
+            .segmenter()
+            .map_err(|_| "the model isn't available".to_string())?;
         let mask = segmenter.segment(photo).map_err(|e| e.to_string())?;
         if let Some(cache) = &self.cache {
             // A cache that can't be written only costs speed later; carry on.

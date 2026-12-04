@@ -5,6 +5,7 @@ mod worker;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
@@ -20,6 +21,10 @@ use worker::{ExportBatch, ExportJob, Prepared, Reply, Request};
 const PREVIEW_EDGE: u32 = 800;
 /// Long edge of list thumbnails, in pixels (drawn at half that, for sharp Retina display).
 const THUMB_EDGE: u32 = 112;
+/// How long the model stays loaded with nothing to do. Unloading gives its memory back
+/// (about 1 GB for the 1024 models, half that for the 512 one); loading it again takes
+/// 2 to 3 seconds.
+const UNLOAD_MODEL_AFTER: Duration = Duration::from_secs(60);
 /// Thumbnails rendered per frame, so a preset change doesn't stall the window.
 const THUMBS_PER_FRAME: usize = 4;
 
@@ -43,6 +48,7 @@ fn main() -> eframe::Result {
                 model,
                 PresetLibrary::default_path(),
                 masks,
+                UNLOAD_MODEL_AFTER,
             )))
         }),
     )
@@ -51,6 +57,8 @@ fn main() -> eframe::Result {
 enum ModelState {
     Loading,
     Ready(Device),
+    /// Unloaded after a quiet spell to free memory; loads again when needed.
+    Resting,
     Failed(String),
 }
 
@@ -135,8 +143,9 @@ impl Studio {
         model_path: PathBuf,
         presets_path: Option<PathBuf>,
         mask_cache: Option<MaskCache>,
+        unload_after: Duration,
     ) -> Self {
-        let (worker, replies) = worker::spawn(ctx.clone(), model_path, mask_cache);
+        let (worker, replies) = worker::spawn(ctx.clone(), model_path, mask_cache, unload_after);
         let mut studio = Self {
             worker,
             replies,
@@ -290,6 +299,7 @@ impl Studio {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
                 Reply::ModelReady(device) => self.model = ModelState::Ready(device),
+                Reply::ModelResting => self.model = ModelState::Resting,
                 Reply::ModelFailed(error) => self.model = ModelState::Failed(error),
                 Reply::Prepared { path, result } => {
                     // The photo may have been removed while it was being prepared.
@@ -524,6 +534,9 @@ impl Studio {
                     "Model ready, running on the {}.",
                     device.describe()
                 ));
+            }
+            ModelState::Resting => {
+                ui.small("Model unloaded to save memory; it reloads when needed.");
             }
             ModelState::Failed(error) => {
                 ui.colored_label(

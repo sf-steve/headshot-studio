@@ -34,6 +34,9 @@ pub enum Error {
 
     #[error("model output was not the expected shape: {0}")]
     UnexpectedOutput(String),
+
+    #[error("this isn't a model the app can use (it needs a BiRefNet export): {0}")]
+    UnsupportedModel(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
