@@ -45,6 +45,14 @@ cargo run --release -p headshot-cli --example contact_sheet -- sheet.png 5 240 o
 
 `--mask-cache` saves masks the first time and reuses them after, so re-framing skips the model. Look at a contact sheet rather than one image at a time. The compose output prints each photo's measurements and any notes (`TopCropped`, `NoNeck` and so on).
 
+For the app, the UI tests in `crates/app/src/tests.rs` drive the real `Studio` through `egui_kittest` and can save screenshots. Extend the ignored end-to-end test (it needs the model and a photo) rather than launching the window and clicking by hand:
+
+```sh
+HEADSHOT_TEST_PHOTO=<photo.jpg> HEADSHOT_TEST_OUT=<dir> cargo test --release -p headshot-studio -- --ignored --nocapture
+```
+
+The harness fails on widgets without an accessible name, so give every control a label.
+
 Real headshots stay out of the repo (`test-photos/` and `out/` are gitignored), since they show real people.
 
 ## Model

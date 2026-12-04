@@ -1,0 +1,121 @@
+use image::imageops::{self, FilterType};
+
+use crate::{Mask, Photo, Placement};
+
+/// A smaller copy of a photo and its mask, for fast previews. Composing it with
+/// `Placement::for_reduced` gives the same picture as the full-size photo, just softer.
+#[derive(Clone, Debug)]
+pub struct Reduced {
+    pub photo: Photo,
+    pub mask: Mask,
+    /// Reduced size divided by full size (1.0 if the photo was already small enough).
+    pub factor: f32,
+}
+
+impl Reduced {
+    /// Shrinks so the long edge is at most `max_edge` pixels.
+    pub fn new(photo: &Photo, mask: &Mask, max_edge: u32) -> Self {
+        let (w, h) = photo.dimensions();
+        let factor = (max_edge as f32 / w.max(h) as f32).min(1.0);
+        if factor >= 1.0 {
+            return Self {
+                photo: photo.clone(),
+                mask: mask.clone(),
+                factor: 1.0,
+            };
+        }
+        let (rw, rh) = (
+            ((w as f32 * factor).round() as u32).max(1),
+            ((h as f32 * factor).round() as u32).max(1),
+        );
+        Self {
+            photo: imageops::resize(photo, rw, rh, FilterType::Triangle),
+            mask: imageops::resize(mask, rw, rh, FilterType::Triangle),
+            // Use the exact ratio so placements line up to the pixel.
+            factor: rw as f32 / w as f32,
+        }
+    }
+}
+
+impl Placement {
+    /// The same placement for a copy of the photo resized by `factor`.
+    pub fn for_reduced(self, factor: f32) -> Self {
+        Self {
+            scale: self.scale / factor,
+            ..self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Backdrop, Color, FramingTargets, Nudge, ScaleBy, analyse, compose, frame};
+
+    /// A head-and-shoulders silhouette on a 1200x1500 photo, the person painted orange.
+    fn person() -> (Photo, Mask) {
+        let inside = |x: f32, y: f32| {
+            let head = ((x - 600.0) / 200.0).powi(2) + ((y - 450.0) / 260.0).powi(2) <= 1.0;
+            let body = y > 700.0 && (x - 600.0).abs() < 110.0 + (y - 700.0) * 1.5;
+            head || body
+        };
+        let mask = Mask::from_fn(1200, 1500, |x, y| {
+            image::Luma([if inside(x as f32, y as f32) { 255 } else { 0 }])
+        });
+        let photo = Photo::from_fn(1200, 1500, |x, y| {
+            image::Rgb([230, 120 + (x % 50) as u8, (y % 40) as u8])
+        });
+        (photo, mask)
+    }
+
+    #[test]
+    fn preview_from_the_reduced_copy_matches_the_full_size_render() {
+        let (photo, mask) = person();
+        let subject = analyse(&mask).unwrap();
+        let backdrop = Backdrop::Solid(Color([20, 40, 80]));
+        let size = 300;
+        let nudge = Nudge {
+            x: 0.05,
+            y: -0.03,
+            zoom: 1.2,
+        };
+        let placement = frame(
+            &subject,
+            &FramingTargets::default(),
+            size,
+            size,
+            ScaleBy::HeadHeight,
+        )
+        .nudged(nudge, size, size);
+
+        let full = compose(&photo, &mask, &backdrop, placement, (size, size), true);
+        let reduced = Reduced::new(&photo, &mask, 500);
+        assert!(reduced.factor < 0.5);
+        let preview = compose(
+            &reduced.photo,
+            &reduced.mask,
+            &backdrop,
+            placement.for_reduced(reduced.factor),
+            (size, size),
+            true,
+        );
+
+        // Same layout: the average difference per channel is tiny.
+        let total: u64 = full
+            .as_raw()
+            .iter()
+            .zip(preview.as_raw())
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = total as f64 / full.as_raw().len() as f64;
+        assert!(mean < 2.0, "mean difference {mean}");
+    }
+
+    #[test]
+    fn small_photos_are_kept_as_they_are() {
+        let (photo, mask) = (Photo::new(300, 200), Mask::new(300, 200));
+        let reduced = Reduced::new(&photo, &mask, 500);
+        assert_eq!(reduced.factor, 1.0);
+        assert_eq!(reduced.photo.dimensions(), (300, 200));
+    }
+}

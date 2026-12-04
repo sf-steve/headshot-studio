@@ -21,7 +21,8 @@ const HEAD_WIDTH_PER_HEIGHT: f32 = 0.93;
 pub struct Subject {
     /// First row of the head.
     pub top: f32,
-    /// Last row of the subject.
+    /// Just below the subject's last row. In a headshot this is always a cut: the photo's
+    /// edge, or a table or desk in front of the person.
     pub bottom: f32,
     /// Horizontal centre of the head.
     pub head_centre_x: f32,
@@ -31,8 +32,6 @@ pub struct Subject {
     pub neck: Option<f32>,
     /// The head touches the top of the photo, so its real top is unknown.
     pub touches_top: bool,
-    /// The subject touches the bottom of the photo (usual for a headshot).
-    pub touches_bottom: bool,
     /// The subject reaches the photo's left or right edge.
     pub touches_sides: bool,
     /// The head band looks like more than one head side by side.
@@ -109,7 +108,6 @@ pub fn analyse(mask: &Mask) -> Option<Subject> {
         head_width: head_width * fx,
         neck: neck.map(|n| n as f32 * fy),
         touches_top: top <= 1,
-        touches_bottom: bottom + 2 >= h,
         touches_sides: touches_side.iter().any(|&t| t),
         several_people,
         width: full_w as f32,
@@ -308,8 +306,26 @@ pub enum Note {
     MovedDown,
     /// The person was made larger than the target so the photo fills the canvas height.
     Enlarged,
-    /// The photo's left or right edge cuts through the person inside the canvas.
-    SideCut,
+    /// A cut through the person (a photo edge, or the bottom of the body) lands inside
+    /// the canvas.
+    EdgeShows,
+}
+
+impl Note {
+    /// A short explanation for the user.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::TopCropped => "The top of the head is cut off in the photo.",
+            Self::NoNeck => {
+                "Couldn't find the neck, so the size is estimated from the head's width."
+            }
+            Self::FellBack => "Sized by head width instead of head height.",
+            Self::SeveralPeople => "There seems to be more than one person.",
+            Self::MovedDown => "Moved down so the body reaches the bottom edge.",
+            Self::Enlarged => "Enlarged so the photo's cut edges don't show.",
+            Self::EdgeShows => "A cut-off edge of the photo or the person shows on the canvas.",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -333,6 +349,40 @@ impl Framing {
             offset_y: ay - (ay - p.offset_y) * nudge.zoom + nudge.y * canvas_height as f32,
         }
     }
+
+    /// The notes for a (possibly nudged) placement: a nudge can reveal a photo edge
+    /// that automatic framing kept hidden, or hide one again.
+    pub fn notes_for(
+        &self,
+        subject: &Subject,
+        placement: Placement,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Vec<Note> {
+        let mut notes: Vec<Note> = self
+            .notes
+            .iter()
+            .copied()
+            .filter(|n| *n != Note::EdgeShows)
+            .collect();
+        if edge_shows(subject, placement, canvas_width, canvas_height) {
+            notes.push(Note::EdgeShows);
+        }
+        notes
+    }
+}
+
+/// Whether an edge of the photo that cuts through the person lands inside the canvas,
+/// leaving a hard line with background beyond it.
+fn edge_shows(subject: &Subject, p: Placement, canvas_width: u32, canvas_height: u32) -> bool {
+    const SLACK: f32 = 0.5;
+    let (cw, ch) = (canvas_width as f32, canvas_height as f32);
+    let (left, top) = (p.offset_x, p.offset_y);
+    let right = left + subject.width * p.scale;
+    let bottom = top + subject.bottom * p.scale;
+    (subject.touches_top && top > SLACK)
+        || bottom < ch - SLACK
+        || (subject.touches_sides && (left > SLACK || right < cw - SLACK))
 }
 
 /// Places the subject on a canvas so the head meets the preset's targets.
@@ -369,10 +419,9 @@ pub fn frame(
     if scaled_by != scale_by {
         notes.push(Note::FellBack);
     }
-    if subject.touches_top && subject.touches_bottom && subject.height * scale < ch {
-        // The photo is cut at both ends and too short for the canvas: only enlarging
-        // hides both cut edges.
-        scale = ch / subject.height;
+    if subject.touches_top && subject.bottom * scale < ch {
+        // Cut at both ends and too short for the canvas: only enlarging hides both edges.
+        scale = ch / subject.bottom;
         notes.push(Note::Enlarged);
     }
 
@@ -386,31 +435,27 @@ pub fn frame(
         // Keep the cut edge of the photo above the canvas, or the head looks flat-topped.
         offset_y = offset_y.min(0.0);
     }
-    if subject.touches_bottom {
-        // Don't leave the body floating above the canvas bottom.
-        let photo_bottom = offset_y + subject.height * scale;
-        if photo_bottom < ch {
-            offset_y += ch - photo_bottom;
-            notes.push(Note::MovedDown);
-        }
+    // Don't leave the body ending in a hard line above the canvas bottom.
+    let body_bottom = offset_y + subject.bottom * scale;
+    if body_bottom < ch {
+        offset_y += ch - body_bottom;
+        notes.push(Note::MovedDown);
     }
 
-    let photo_left = offset_x;
-    let photo_right = offset_x + subject.width * scale;
-    if subject.touches_sides && (photo_left > 0.0 || photo_right < cw) {
-        notes.push(Note::SideCut);
+    let placement = Placement {
+        scale,
+        offset_x,
+        offset_y,
+    };
+    if edge_shows(subject, placement, canvas_width, canvas_height) {
+        notes.push(Note::EdgeShows);
     }
 
-    let anchor = (cw / 2.0, offset_y + subject.top * scale);
     Framing {
-        placement: Placement {
-            scale,
-            offset_x,
-            offset_y,
-        },
+        placement,
         scaled_by,
         notes,
-        anchor,
+        anchor: (cw / 2.0, offset_y + subject.top * scale),
     }
 }
 
@@ -488,7 +533,11 @@ mod tests {
         let mask = draw(800, 1000, &[&Figure::standard(400.0)]);
         let subject = analyse(&mask).unwrap();
         assert!(subject.neck.is_some());
-        assert!(!subject.touches_top && subject.touches_bottom);
+        assert!(!subject.touches_top);
+        assert!(
+            close(subject.bottom, 1000.0, 3.0),
+            "body runs to the photo's edge"
+        );
 
         let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
         let p = framing.placement;
@@ -634,7 +683,7 @@ mod tests {
         let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
         let p = framing.placement;
         assert!(framing.notes.contains(&Note::MovedDown));
-        assert!(p.offset_y + subject.height * p.scale >= CANVAS as f32 - 0.5);
+        assert!(p.offset_y + subject.bottom * p.scale >= CANVAS as f32 - 0.5);
     }
 
     #[test]
@@ -649,7 +698,7 @@ mod tests {
         let p = framing.placement;
         assert!(framing.notes.contains(&Note::Enlarged));
         assert!(p.offset_y <= 0.0);
-        assert!(p.offset_y + subject.height * p.scale >= CANVAS as f32 - 0.5);
+        assert!(p.offset_y + subject.bottom * p.scale >= CANVAS as f32 - 0.5);
     }
 
     #[test]
@@ -657,6 +706,58 @@ mod tests {
         // Photo ends just below the shoulders' slope.
         let mask = draw(800, 560, &[&Figure::standard(400.0)]);
         assert!(analyse(&mask).unwrap().neck.is_some());
+    }
+
+    #[test]
+    fn shrinking_by_hand_reveals_the_photo_edge_and_is_noted() {
+        let subject = analyse(&draw(800, 1000, &[&Figure::standard(400.0)])).unwrap();
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        let auto = framing.placement;
+        assert!(
+            !framing
+                .notes_for(&subject, auto, CANVAS, CANVAS)
+                .contains(&Note::EdgeShows)
+        );
+
+        let shrunk = framing.nudged(
+            Nudge {
+                zoom: 0.4,
+                ..Nudge::default()
+            },
+            CANVAS,
+            CANVAS,
+        );
+        assert!(
+            framing
+                .notes_for(&subject, shrunk, CANVAS, CANVAS)
+                .contains(&Note::EdgeShows)
+        );
+    }
+
+    #[test]
+    fn body_cut_by_a_table_counts_as_a_cut_edge() {
+        // The mask stops 100px above the photo's bottom, as when a desk hides the body.
+        let mut mask = draw(800, 1000, &[&Figure::standard(400.0)]);
+        for y in 900..1000 {
+            for x in 0..800 {
+                mask.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+        let subject = analyse(&mask).unwrap();
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        let shrunk = framing.nudged(
+            Nudge {
+                zoom: 0.6,
+                ..Nudge::default()
+            },
+            CANVAS,
+            CANVAS,
+        );
+        assert!(
+            framing
+                .notes_for(&subject, shrunk, CANVAS, CANVAS)
+                .contains(&Note::EdgeShows)
+        );
     }
 
     #[test]

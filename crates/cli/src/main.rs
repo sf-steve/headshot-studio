@@ -250,6 +250,7 @@ fn run_compose(
         };
         let framing = frame(&subject, &preset.framing, size.0, size.1, scale_by);
         let placement = framing.nudged(nudge, size.0, size.1);
+        let notes = framing.notes_for(&subject, placement, size.0, size.1);
         compose(&photo, &mask, &backdrop, placement, size, preset.circle)
             .save(&target)
             .with_context(|| format!("writing {}", target.display()))?;
@@ -262,10 +263,10 @@ fn run_compose(
             fmt(subject.head_height()),
             framing.scaled_by,
             placement.scale,
-            if framing.notes.is_empty() {
+            if notes.is_empty() {
                 String::new()
             } else {
-                format!(" | check: {:?}", framing.notes)
+                format!(" | check: {notes:?}")
             },
             target.display()
         );

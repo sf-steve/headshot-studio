@@ -9,6 +9,7 @@ mod error;
 mod framing;
 mod load;
 mod preset;
+mod reduced;
 mod segment;
 
 pub use backdrop::Backdrop;
@@ -19,6 +20,7 @@ pub use error::{Error, Result};
 pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
 pub use load::load;
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
+pub use reduced::Reduced;
 pub use segment::{Segmenter, default_model_path};
 
 /// A decoded photo, upright, in RGB.

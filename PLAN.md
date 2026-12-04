@@ -69,8 +69,9 @@ Edge cases, each reported as a note for the user to check:
 
 - **No neck** (long hair over the shoulders, a high collar): the head's widest row is guessed and the scale comes from head width. This looked right on the long-hair test photo, but it's the least reliable path. If real photos are often wrong here, that's the case for a face detector.
 - **Head cropped at the top:** the neck is placed where it would normally be, the scale comes from width, and the photo's cut edge is kept above the canvas so the head never looks flat-topped.
-- **Body would float:** if the photo's bottom edge would land above the canvas bottom (a tight crop), the person is moved down. If the photo is also cut at the top, the person is enlarged instead, since that's the only way to hide both edges.
-- **Several people** (several heads side by side in the head band) and **side cut** (the photo's side edge cuts through the person inside the canvas) are flagged but not corrected.
+- **Body would float:** the person's lowest row is always treated as a cut, whether it's the photo's edge or a table or desk in front of them. (Milestone 3 found a photo where a table hides the body 7% above the photo's edge.) If that cut would land above the canvas bottom (a tight crop), the person is moved down. If the photo is also cut at the top, the person is enlarged instead, since that's the only way to hide both edges.
+- **Several people** (several heads side by side in the head band) are flagged but not corrected.
+- **Edge shows:** a cut through the person (a photo edge, or the bottom of the body) lands inside the canvas. This is checked again after every manual nudge, because shrinking or moving the person by hand can reveal an edge that automatic framing kept hidden.
 
 The user can then nudge the result: drag on the preview to move it and scroll to scale, plus sliders for precise values. Add a proper face detector only if this proves unreliable on real photos.
 
@@ -115,12 +116,25 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - All five ordinary solo portraits found a neck and framed consistently. The long-hair portrait fell back to width and still looked right.
   - The spacesuit, dog and group photos are framed oddly but flagged, which is acceptable for a headshot tool.
   - Open question: on a tight crop, the person is moved down and the head sits low. The alternative is to enlarge them instead. To revisit with real photos.
-- [ ] **3. The app.** An eframe window:
+- [x] **3. The app.** An eframe window:
   - open an image and run `segment` on a background thread
   - pick a preset
   - live preview from the downscaled cache
   - drag and scroll to nudge, plus sliders
   - export a single PNG, optionally with a transparent background
+
+  **Results (2026-12-04):**
+  - A worker thread owns the model. It loads the model at startup, then decodes, segments and measures each photo you open, keeping masks in memory keyed by path and modified time.
+  - The preview composes a copy with a 1600px long edge at up to 800px, with the same `frame` and `compose` calls as export. A core test checks the preview matches the full-size render.
+  - Export renders at full size on its own thread.
+  - Photos open from a button or by drag and drop. A "Reload presets" button picks up edits to `presets.json`.
+  - Framing notes are shown in plain English, recomputed after each nudge.
+  - UI tests drive the real `Studio` through `egui_kittest` (clicks, drags, scrolls, screenshots):
+    - a fast test runs with the normal suite;
+    - an end-to-end session with the real model runs on request: `HEADSHOT_TEST_PHOTO=<jpg> HEADSHOT_TEST_OUT=<dir> cargo test --release -p headshot-studio -- --ignored --nocapture`.
+
+    The harness also enforces accessible names: the preset picker needed a label.
+  - Opening a photo takes about 7 to 8s for an 18 MP JPEG, mostly the model. Reopening it skips the model.
 - [ ] **4. Batch.**
   - Pick a folder or drop many files, and show a list with a thumbnail per photo. Flag photos where framing couldn't find the top of the head.
   - Apply one preset to all of them, with per-photo nudges, and export everything to an output folder.
@@ -137,7 +151,7 @@ Each milestone ends in something runnable. Work through them in order and adjust
   - accept JPEG and PNG only, and convert HEIC beforehand (macOS can do this with `sips`)
   - add `libheif` support, which brings in a C library and complicates the Windows build
 
-  Decide before milestone 3.
+  The app currently accepts JPEG and PNG only. Still to decide.
 - **Colour profiles.** iPhone photos are usually in Display P3, and `image` ignores embedded profiles, so colours may shift slightly. Treat everything as sRGB at first and revisit if the shift is visible.
 
 ## Test material
