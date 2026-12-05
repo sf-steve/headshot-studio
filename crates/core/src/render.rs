@@ -78,11 +78,13 @@ fn place(
     (placement, notes)
 }
 
-/// Colour that removed parts of the photo are tinted towards while touching up.
-const REMOVED_TINT: [f32; 3] = [200.0, 40.0, 70.0];
+/// How much of the photo shows through where the mask leaves it out, in the touch-up
+/// view: enough to see what's there, faint enough to be clearly not in the picture.
+const GHOST_OPACITY: f32 = 0.4;
 
-/// As `render`, but for touching up: the parts of the photo the mask leaves out are shown
-/// too, dimmed and tinted red, so it's clear what the Restore brush would bring back.
+/// As `render`, but for the Restore brush: the parts of the photo the mask leaves out show
+/// as a faint grey ghost over the background, so it's clear what Restore would bring back
+/// and that it isn't in the picture now.
 pub fn render_touch_up(
     source: Source,
     look: Look,
@@ -113,9 +115,12 @@ pub fn render_touch_up(
         .zip(whole.pixels())
         .zip(cut_out.pixels())
     {
-        let removed = |c: usize| (f32::from(photo[c]) * 0.45 + REMOVED_TINT[c] * 0.35) as u8;
-        let tinted = [removed(0), removed(1), removed(2)];
-        *under = over(tinted, f32::from(photo[3]) / 255.0, *under);
+        let grey = (0.2126 * f32::from(photo[0])
+            + 0.7152 * f32::from(photo[1])
+            + 0.0722 * f32::from(photo[2]))
+        .round() as u8;
+        let ghost = GHOST_OPACITY * f32::from(photo[3]) / 255.0;
+        *under = over([grey; 3], ghost, *under);
         *under = over([top[0], top[1], top[2]], f32::from(top[3]) / 255.0, *under);
     }
     if look.preset.circle {
@@ -143,7 +148,7 @@ mod tests {
     use crate::{Color, FramingTargets, analyse};
 
     #[test]
-    fn touching_up_shows_the_left_out_photo_tinted_and_the_person_as_usual() {
+    fn the_restore_view_shows_the_left_out_photo_as_a_faint_grey_ghost() {
         // A green photo; the mask keeps a head and shoulders in the middle.
         let photo = Photo::from_pixel(400, 500, image::Rgb([40, 200, 60]));
         let mask = Mask::from_fn(400, 500, |x, y| {
@@ -192,15 +197,20 @@ mod tests {
             normal.image.get_pixel(hx, hy),
             touching.image.get_pixel(hx, hy)
         );
-        // Beside it, the normal picture shows the backdrop; touching up shows the photo,
-        // darker and redder than it really is.
+        // Beside it, the normal picture shows the backdrop. The Restore view shows the
+        // photo there too, but grey (the green is gone) and see-through: nearer the
+        // backdrop than the photo.
         let (bx, by) = to_canvas(40.0, 160.0);
+        let backdrop = [10i32, 20, 120];
         assert_eq!(normal.image.get_pixel(bx, by).0, [10, 20, 120, 255]);
-        let tinted = touching.image.get_pixel(bx, by).0;
+        let ghost = touching.image.get_pixel(bx, by).0.map(i32::from);
+        assert!((ghost[1] - ghost[0]).abs() < 15, "grey: {ghost:?}");
+        let distance = |a: [i32; 3], b: [i32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).sum::<i32>();
+        let ghost = [ghost[0], ghost[1], ghost[2]];
+        assert!(distance(ghost, backdrop) > 40, "visible: {ghost:?}");
         assert!(
-            tinted[1] < 200 && tinted[1] > 60,
-            "dimmed green: {tinted:?}"
+            distance(ghost, backdrop) < distance(ghost, [40, 200, 60]),
+            "faint: {ghost:?}"
         );
-        assert!(tinted[0] > 40, "tinted red: {tinted:?}");
     }
 }

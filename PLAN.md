@@ -376,7 +376,7 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
   - **As planned, with these details:**
     - "Touch up" in the left panel replaces the position controls while it's on. Tools: Erase, Restore, Remove piece. Brush size is in points on screen (4 to 200), so it feels the same at any zoom; it's turned into photo pixels when the stroke starts. Softness runs from a hard edge to a fade from the centre.
     - In touch-up mode, dragging paints instead of moving the photo. Scroll looks around and pinch zooms, at any zoom. While painting, the preview is a draft from the reduced copy; when the stroke ends it's redrawn from the full-size photo.
-    - What the mask leaves out shows as the photo, dimmed and tinted red, over the preset's background (`render_touch_up` in core).
+    - What the mask leaves out shows as the photo, dimmed and tinted red, over the preset's background (`render_touch_up` in core). Changed after trying it; see "Touch-up views" below.
     - Undo history keeps whole lists of edits, so "Clear touch-ups" can be undone too. The history lasts for the session; the edits themselves are saved after every change.
     - Remove piece looks up to 12 photo pixels from the click for a piece, clears it with a 2-pixel faint edge, and refuses anything that is more than half the mask ("That's part of the person. Use Erase for it.").
     - Files: `touchups/<hash>.json` beside `presets.json`. The hash is FNV-1a, written out by hand rather than Rust's standard hasher, which may change between Rust versions and would lose saved work. The mask cache still uses the standard one; losing a cached mask only costs a re-run of the model.
@@ -385,6 +385,12 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
   - **Checked on a real photo:**
     - In the end-to-end test, erasing across a shoulder showed the tinted band while touching up and the backdrop afterwards. Re-exporting all four photos changed exactly that photo's file.
     - The CLI, given a touch-up file written by hand with the same hash, applied it ("2 touch-ups applied") with a soft-edged band in the output. A Remove piece click on empty background changed nothing.
+  - **Touch-up views (2026-12-05, after trying it):** with the tinted original always showing, you couldn't tell whether something had been erased. Erased hair still looked like hair, and on a reddish photo background the tint matched. Seeing the original only helps Restore; Erase needs to see the result.
+    - Erase and Remove piece now show the finished picture, as it will export.
+    - Restore shows what's been removed as a faint grey ghost (the photo in grey at 40% over the background), clearly not part of the picture. Choosing Restore ticks "Show removed parts"; choosing the other tools unticks it.
+    - Holding Option switches between the two for a moment.
+    - "Check the cut-out on": Preset's, White, Black or Green, for spotting stray hair that blends into the preset's background. It only changes the preview.
+    - Tests: core, the ghost is grey and nearer the background than the photo; UI, which view each tool, the tick box and Option give, and the Check on choice.
 
 ## After the milestones
 

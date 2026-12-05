@@ -6,7 +6,9 @@
 use std::path::Path;
 
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Response, Vec2};
-use headshot_core::{Edit, Mask, Piece, Reduced, Stroke, TouchUpStore, apply_edits, remove_piece};
+use headshot_core::{
+    Color, Edit, Mask, Piece, Reduced, Stroke, TouchUpStore, apply_edits, remove_piece,
+};
 
 use crate::worker::Request;
 use crate::{Item, ItemState, Studio, Zoom};
@@ -18,6 +20,43 @@ pub enum Tool {
     RemovePiece,
 }
 
+/// A background to judge the cut-out against while touching up: stray dark hair is easy
+/// to miss on navy and plain on white.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckOn {
+    /// The preset's own background, as it will export.
+    Preset,
+    White,
+    Black,
+    Green,
+}
+
+impl CheckOn {
+    fn colour(self) -> Option<Color> {
+        match self {
+            Self::Preset => None,
+            Self::White => Some(Color([255, 255, 255])),
+            Self::Black => Some(Color([0, 0, 0])),
+            Self::Green => Some(Color([0, 177, 64])),
+        }
+    }
+}
+
+/// How the preview is drawn in touch-up mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// Show what the mask leaves out as a faint ghost, rather than the finished picture.
+    pub ghost: bool,
+    pub check_on: CheckOn,
+}
+
+impl View {
+    /// The background to draw on instead of the preset's, if any.
+    pub fn backdrop(self) -> Option<Color> {
+        self.check_on.colour()
+    }
+}
+
 /// The brush settings, kept between photos.
 pub struct Brush {
     pub tool: Tool,
@@ -25,6 +64,10 @@ pub struct Brush {
     pub size: f32,
     /// 0 is a hard edge, 1 fades from the centre.
     pub softness: f32,
+    /// Show what's been removed. Choosing Restore turns it on and the other tools turn it
+    /// off; holding Option switches it for a moment.
+    pub show_removed: bool,
+    pub check_on: CheckOn,
 }
 
 impl Default for Brush {
@@ -33,6 +76,8 @@ impl Default for Brush {
             tool: Tool::Erase,
             size: 30.0,
             softness: 0.3,
+            show_removed: false,
+            check_on: CheckOn::Preset,
         }
     }
 }
@@ -250,6 +295,17 @@ impl Studio {
         });
     }
 
+    /// How the preview should look now, in touch-up mode: the finished picture, or what's
+    /// been removed if that's ticked, the other way round while Option is held.
+    pub(crate) fn touch_up_view(&self, ctx: &egui::Context) -> Option<View> {
+        self.touching_up.as_ref()?;
+        let option_held = ctx.input(|i| i.modifiers.alt);
+        Some(View {
+            ghost: self.brush.show_removed != option_held,
+            check_on: self.brush.check_on,
+        })
+    }
+
     /// Where a point on screen falls on the full-size photo, in its pixels.
     fn to_photo(&self, pos: Pos2) -> Option<[f32; 2]> {
         let rect = self.preview_rect?;
@@ -409,15 +465,44 @@ impl Studio {
                 (Tool::Restore, "Restore"),
                 (Tool::RemovePiece, "Remove piece"),
             ] {
-                if ui.selectable_label(self.brush.tool == tool, name).clicked() {
+                if ui.selectable_label(self.brush.tool == tool, name).clicked()
+                    && self.brush.tool != tool
+                {
                     self.brush.tool = tool;
+                    // Restore needs to see what's been removed; the others, the result.
+                    self.brush.show_removed = tool == Tool::Restore;
                 }
             }
         });
         ui.small(match self.brush.tool {
-            Tool::Erase => "Drag over the preview to remove. Red shows what's left out.",
-            Tool::Restore => "Drag over the red to bring it back.",
+            Tool::Erase => {
+                "Drag over the preview to remove. Hold Option to see what's \
+                            been removed."
+            }
+            Tool::Restore => {
+                "Drag over the faint grey to bring it back. Hold Option to \
+                              see the result."
+            }
             Tool::RemovePiece => "Click a stray piece, such as a blob of background, to remove it.",
+        });
+        ui.checkbox(&mut self.brush.show_removed, "Show removed parts")
+            .on_hover_text("Hold Option to switch for a moment.");
+        ui.label("Check the cut-out on")
+            .on_hover_text("A contrasting background makes stray hair easy to spot.");
+        ui.horizontal(|ui| {
+            for (check_on, name) in [
+                (CheckOn::Preset, "Preset's"),
+                (CheckOn::White, "White"),
+                (CheckOn::Black, "Black"),
+                (CheckOn::Green, "Green"),
+            ] {
+                if ui
+                    .selectable_label(self.brush.check_on == check_on, name)
+                    .clicked()
+                {
+                    self.brush.check_on = check_on;
+                }
+            }
         });
         let brush = self.brush.tool != Tool::RemovePiece;
         ui.add_enabled(

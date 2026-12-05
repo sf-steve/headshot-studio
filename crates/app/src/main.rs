@@ -22,7 +22,7 @@ use headshot_core::{
     PresetLibrary, Quality, Reduced, SharedPresets, Source, TouchUpStore, default_model_path,
     is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
-use touch_up::{Brush, TouchUp, TouchUps};
+use touch_up::{Brush, TouchUp, TouchUps, View};
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
 /// The preview is rendered at the size it's shown, in screen pixels, but no bigger than
@@ -225,6 +225,8 @@ struct Studio {
     /// Touch-up mode, while it's on, and the brush it paints with.
     touching_up: Option<TouchUp>,
     brush: Brush,
+    /// How the preview was last drawn in touch-up mode (`None` outside it).
+    preview_view: Option<View>,
     /// Where each photo's touch-ups are saved.
     touch_ups: Option<TouchUpStore>,
 
@@ -298,6 +300,7 @@ impl Studio {
             preview_map: None,
             touching_up: None,
             brush: Brush::default(),
+            preview_view: None,
             touch_ups,
             export: ExportState::Idle,
             export_folder: None,
@@ -753,7 +756,8 @@ impl Studio {
     // ----- drawing pictures -----
 
     /// Renders a picture of `copy` with `mask` at `edge`, with the same framing as export.
-    /// With `touching_up`, what the mask leaves out shows as well, tinted.
+    /// In touch-up mode, `view` can show what the mask leaves out, or check the cut-out on
+    /// another background.
     fn draw(
         &self,
         prepared: &Prepared,
@@ -761,11 +765,14 @@ impl Studio {
         nudge: Nudge,
         edge: u32,
         quality: Quality,
-        touching_up: bool,
+        view: Option<View>,
     ) -> Option<(ColorImage, Vec<Note>, Placement)> {
         let subject = prepared.subject.as_ref()?;
         let preset = self.current_preset()?;
-        let backdrop = self.active_backdrop()?;
+        let backdrop = match view.and_then(View::backdrop) {
+            Some(colour) => Backdrop::Solid(colour),
+            None => self.active_backdrop()?,
+        };
         let source = Source {
             photo: &copy.photo,
             mask,
@@ -777,7 +784,7 @@ impl Studio {
             backdrop: &backdrop,
         };
         let (w, h) = scaled_size(preset, edge);
-        let rendered = if touching_up {
+        let rendered = if view.is_some_and(|view| view.ghost) {
             render_touch_up(source, look, nudge, (w, h), quality)
         } else {
             render(source, look, nudge, (w, h), quality)
@@ -796,6 +803,8 @@ impl Studio {
         };
         self.preview_dirty = false;
         self.preview_is_draft = quality == Quality::Draft;
+        let view = self.touch_up_view(ctx);
+        self.preview_view = view;
         let edge = if self.preview_edge == 0 {
             THUMB_EDGE // not laid out yet
         } else {
@@ -823,15 +832,7 @@ impl Studio {
                 }
                 None => mask,
             };
-            let touching_up = self.touching_up.is_some();
-            self.draw(
-                prepared,
-                (copy, mask),
-                item.nudge,
-                edge,
-                quality,
-                touching_up,
-            )
+            self.draw(prepared, (copy, mask), item.nudge, edge, quality, view)
         });
         // Past 100%, show each pixel as a sharp square rather than smoothing it.
         let options = match self.zoom {
@@ -876,7 +877,7 @@ impl Studio {
                     item.nudge,
                     THUMB_EDGE,
                     Quality::Final,
-                    false,
+                    None,
                 )
             });
             let item = &mut self.items[index];
@@ -2175,6 +2176,10 @@ impl eframe::App for Studio {
         egui::CentralPanel::default().show(ui, |ui| self.preview_area(ui));
         self.options_window(&ctx);
 
+        // Ticking "Show removed parts", holding Option or checking on another background.
+        if self.touch_up_view(&ctx) != self.preview_view {
+            self.preview_dirty = true;
+        }
         // Once the photo stops moving, replace a draft preview with a full one.
         if self.preview_dirty || (self.preview_is_draft && !self.moving) {
             self.refresh_preview(&ctx);

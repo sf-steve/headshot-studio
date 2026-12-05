@@ -363,6 +363,59 @@ fn painting_erases_and_restores_and_undo_brings_it_back() {
 }
 
 #[test]
+fn erasing_shows_the_result_restore_shows_what_was_removed_and_option_peeks() {
+    use touch_up::{CheckOn, View};
+    let dir = temp_dir("views");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    let view = |harness: &Harness<'_, Studio>| harness.state().preview_view;
+    assert_eq!(view(&harness), None, "outside touch-up mode");
+
+    // Erase shows the finished picture, on the preset's own background.
+    click(&mut harness, "Touch up");
+    let result = View {
+        ghost: false,
+        check_on: CheckOn::Preset,
+    };
+    let ghost = View {
+        ghost: true,
+        ..result
+    };
+    assert_eq!(view(&harness), Some(result));
+
+    // Holding Option peeks at what's been removed, and letting go goes back.
+    harness.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    harness.run_steps(3);
+    assert_eq!(view(&harness), Some(ghost));
+    harness.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    harness.run_steps(3);
+    assert_eq!(view(&harness), Some(result));
+
+    // Restore needs to see what's been removed; back to Erase, the result again.
+    click(&mut harness, "Restore");
+    assert_eq!(view(&harness), Some(ghost));
+    click(&mut harness, "Erase");
+    assert_eq!(view(&harness), Some(result));
+    click(&mut harness, "Show removed parts");
+    assert_eq!(view(&harness), Some(ghost));
+    click(&mut harness, "Show removed parts");
+
+    // A contrasting background, for spotting stray hair. Only the preview changes.
+    click(&mut harness, "Green");
+    assert_eq!(
+        view(&harness),
+        Some(View {
+            check_on: CheckOn::Green,
+            ..result
+        })
+    );
+    click(&mut harness, "Done touching up");
+    assert_eq!(view(&harness), None);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn remove_piece_takes_a_stray_blob_but_not_the_person() {
     let dir = temp_dir("piece");
     let mut harness = studio_without_model(&dir);
@@ -1000,7 +1053,15 @@ fn drive_a_batch_session_end_to_end() {
     harness.drop_at(end);
     harness.run_steps(3);
     assert_eq!(harness.state().items[touched].touch_ups.edits.len(), 1);
+    // Erase shows the result; Restore shows what was removed as a faint ghost; and the
+    // cut-out can be checked on a contrasting background.
     shot(&mut harness, "3a-touching-up");
+    click(&mut harness, "Restore");
+    shot(&mut harness, "3a1-restore-ghost");
+    click(&mut harness, "Erase");
+    click(&mut harness, "Green");
+    shot(&mut harness, "3a1b-check-on-green");
+    click(&mut harness, "Preset's");
     click(&mut harness, "Done touching up");
     harness.run_steps(3);
     shot(&mut harness, "3a2-touched-up");
