@@ -392,6 +392,37 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
     - "Check the cut-out on": Preset's, White, Black or Green, for spotting stray hair that blends into the preset's background. It only changes the preview.
     - Tests: core, the ghost is grey and nearer the background than the photo; UI, which view each tool, the tick box and Option give, and the Check on choice.
 
+### Round three (asked for on 2026-12-05)
+
+Four improvements on the `enhancements-2` branch, one commit each. Mac signing and notarising was left out for now.
+
+- [ ] **14. Everything about a photo is saved, and the last batch can be reopened.**
+  - Today touch-ups come back when a photo is added again, but its position doesn't, which is inconsistent and loses work.
+  - The per-photo file grows to hold everything set for that photo: position, edge and colour (milestones 15 and 16), and touch-ups. It moves from `touchups/` to `photos/` beside `presets.json`, named the same way (stable hash of path, size and modified time). Older files carry no position, so it's optional when reading. Touch-ups saved in the day before this aren't carried over: the feature was never released.
+  - The list of photos is saved too, and when the window opens empty, "Reopen last photos (N)" adds them again, each with its own settings. So last month's batch can be redone with a new preset in two clicks.
+  - The CLI applies a photo's saved position as well as its touch-ups, so its output matches the app. `--nudge-x`, `--nudge-y` and `--zoom` still override it. `--touch-ups` becomes `--photo-settings <dir>`.
+  - Tests: core, settings round-trip and old files without a position still read; UI, a nudged photo comes back nudged, and the reopen button brings back the batch.
+
+- [ ] **15. Edge controls: tighten and soften.**
+  - On a contrasting background, a faint light halo shows where the old background clings to the edge of the hair. Brushing that off every photo is tedious.
+  - Two sliders for the photo, with "Use for all photos":
+    - **Tighten edge** pushes the half-see-through outer ring of the cut-out to fully clear (a levels adjustment on the mask). Solid parts don't move, and fine hair thins rather than vanishing, unlike shrinking the shape.
+    - **Soften edge** blurs the mask's edge a little, for a gentler join.
+  - Done in `compose`, on the mask at output size, before edge colour cleaning. That's cheap, and the same at preview and export size because the blur is measured against the canvas.
+  - Tests: core, tightening clears soft edge pixels and keeps solid ones; softening widens the edge; zero changes nothing; the preview and export agree. Checked on real photos at 100% against the green check background, before and after.
+
+- [ ] **16. Brightness and warmth, and evening out warmth across a batch.**
+  - Photos from different shoots differ in brightness and warmth, which shows side by side.
+  - **Not matched automatically: brightness.** Matching it from faces would make darker-skinned people lighter and lighter-skinned people darker, because skin isn't a neutral reference. Brightness is a manual slider per photo, with "Use for all photos".
+  - **Warmth** can be evened out: "Even out warmth" measures each photo on the near-neutral parts of the person (white shirts, grey jackets, the whites of the eyes, teeth), which should look neutral in any shoot. It ignores skin and coloured clothing by leaving out saturated pixels. Each photo's warmth slider is set to bring it towards the batch's middle, within a small limit. A photo without enough neutral pixels is left alone and the summary says so. The sliders show what it did, and "Reset" undoes it.
+  - Applied to the person only, never the background, in linear light (the brightness slider is in stops, warmth moves red against blue).
+  - Tests: core, brightness lightens and darkens, warmth shifts red against blue, zero changes nothing, the background is untouched; the warmth estimate finds a cast on a made-up photo with a grey shirt and ignores skin-coloured pixels. Checked on the test photos with a contact sheet.
+
+- [ ] **17. Undo for position and adjustments, and a "Touched up" mark.**
+  - Cmd Z and Shift Cmd Z undo and redo position, edge and colour changes for the selected photo when not touching up (touching up keeps its own history). A drag, a slider drag or a burst of scrolling is one step.
+  - The photo list shows "Touched up" for photos with touch-ups, beside "Adjusted".
+  - Tests: UI, a drag undoes in one step and redoes; a slider change undoes; the list shows the mark.
+
 ## After the milestones
 
 ### GPU inference (2026-12-04)
