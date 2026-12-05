@@ -478,6 +478,26 @@ On the `ui-two-scopes` branch.
   - "Even out warmth" is greyed out with a single photo. Copy to says "Copy to N photos", or "Nothing would change" when every other photo already matches.
   - A scrolling area inside the presets window swallowed clicks on Save and Cancel in the UI tests, so the window isn't scrolled; the editor fits from the top of a 560-point window.
 
+- [ ] **19. Face restoration for poor photos (spike, `face-restoration` branch).**
+  - Some photos arrive small, soft and compressed. The test case is a 400 x 400 JPEG of 34 KB with the face about 150 pixels across, cropped tight at the top and on one shoulder.
+  - **This changes a non-goal:** restoration models redraw the face, which "the person's pixels are never redrawn" ruled out. It's explored here as a deliberate, per-photo choice the user makes, with a before and after.
+  - Pipeline (`restore.rs`, and the `restore_spike` example): find the face and five points with YuNet; line the face up with the FFHQ template at 512 x 512; restore it; paste it back into the photo enlarged so the face is about template size (at most 4x), fading out towards the square's edges. The rest of the photo is enlarged by resampling, or by Real-ESRGAN. `scripts/fetch-restore-models.sh` fetches the models (1.3 GB, checksums pinned).
+
+  **Spike results (2026-12-05):**
+  - **Licences** (repositories read on 2026-12-05; not legal advice): YuNet (MIT) and Real-ESRGAN (BSD 3-clause) are clear for commercial use. CodeFormer is non-commercial only (S-Lab License 1.0). GPEN has no licence, and its author mentions "commercial issues". GFPGAN and RestoreFormer++ have Apache 2.0 code, but no stated terms for their weights, and GFPGAN's licence lists non-commercial third-party parts (StyleGAN2, DFDNet). **None of the face models is clearly cleared for use at work.**
+  - **Speed, on the CPU:** finding the face 0.05s; restoring 1.1 to 2.6s (GPEN and GFPGAN quickest, CodeFormer slowest); loading each model 0.2 to 0.5s. Real-ESRGAN took 28s for the 400 x 400 photo (the fp16 export on the CPU, in 192-pixel tiles); not looked into, as its result wasn't wanted (below).
+  - **Memory:** 1.2 GB at the peak running every model in turn, well inside the 4 GB target.
+  - **Results on the test photo** (512 x 512 faces compared side by side, then through the Navy preset):
+    - All four make the face clearly sharper: eyes, teeth, eyebrows and hair strands near the face.
+    - GFPGAN changes the face most: narrower cheeks, smoother skin, smile lines softened. It looks younger and less like her.
+    - CodeFormer at fidelity 0.5 is similar; at 0.8 it keeps the face's shape and lines and is the closest to the photo, with less added sharpness.
+    - GPEN and RestoreFormer++ keep the skin's texture and the face's shape well, a little over-sharpened.
+    - Real-ESRGAN on its own looks painted: the wood background smears and the skin turns waxy. Not worth its 28s.
+    - The paste-back fades without a visible join, but hair outside the restored square stays soft, so there's a sharp face inside softer hair.
+    - At Navy's 1000 pixels the face is about 250 pixels across, so the gain is smaller than at 512; it matters more for larger exports.
+  - **Framing, separately:** the same photo shows the tight-crop problem. Framing moves the person down so the body reaches the bottom edge, which leaves a small head at the foot of an empty canvas. That's for the framing code, not a model, and needs no licence.
+  - Not done in the spike: the app, the GPU, and the mask cache (an enhanced photo gets a new mask, which is fine).
+
 - [x] **20. Framing tightly cropped photos** (`tight-crop-framing` branch; 19 is the face restoration spike on its own branch).
   - A tight photo, cut just below the shoulders, was framed by moving the person down until the body reached the canvas bottom. The test photo (400 x 400, long hair, no neck found, so sized by a hair-and-shoulders width of 264 pixels) ended up with the head top at 54% of the canvas: a small head at the foot of an empty canvas.
   - **Now**, in `frame`:

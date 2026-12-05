@@ -211,8 +211,8 @@ fn environment() -> Result<Environment> {
     Ok(environment)
 }
 
-/// Loads another model (finding faces) on the CPU, with the same memory settings as
-/// BiRefNet. Fails with `ModelMissing` if the file isn't there.
+/// Loads another model (finding faces, face restoration, upscaling) on the CPU, with the
+/// same memory settings as BiRefNet. Fails with `ModelMissing` if the file isn't there.
 pub(crate) fn open_on_cpu(model_path: &Path) -> Result<Session> {
     if !model_path.exists() {
         return Err(Error::ModelMissing(model_path.to_owned()));

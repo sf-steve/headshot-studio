@@ -18,6 +18,7 @@ mod preset;
 mod reduced;
 mod refine;
 mod render;
+mod restore;
 mod segment;
 mod share;
 mod touchup;
@@ -41,6 +42,9 @@ pub use pngfile::{Indexed, PngSize, encode_png, fill_hidden, reduce_colours};
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
 pub use render::{Look, Rendered, Source, render, render_touch_up, scaled_size};
+pub use restore::{
+    FaceRestorer, Similarity, UPSCALE, Upscaler, align, model_io, paste_back, scale_for,
+};
 pub use segment::{Device, Segmenter, default_model_path};
 pub use share::{ImportSummary, SharedPresets};
 pub use touchup::{Edit, Piece, Stroke, apply_edits, remove_piece};
