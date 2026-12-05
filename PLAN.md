@@ -287,7 +287,7 @@ Each milestone ends in something runnable. Work through them in order and adjust
 
 Four improvements, built in this order on the `enhancements` branch, one commit each, merged into `main` when reviewed. The preview comes first because the touch-up brushes need zoom to work precisely.
 
-- [ ] **10. A sharp preview that shows its zoom.**
+- [x] **10. A sharp preview that shows its zoom.**
   - Why it looks blurry today:
     - The preview is rendered 800 pixels across, then stretched to fit the panel. On a Retina screen the panel is about 1,400 real pixels wide.
     - It's drawn from a copy of the photo reduced to 1,280 pixels, so a tight crop of a large photo is enlarged before it's even drawn.
@@ -298,6 +298,14 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
     - **Zoom controls:** a bar above the preview with Fit, 100% and 200% buttons, - and +, and a readout such as "Fit (68%)". Here 100% means one exported pixel to one screen pixel, so on a Retina screen a 1000-pixel picture is shown 500 points wide. Keyboard: Cmd+0 for Fit, Cmd+1 for 100%, Cmd+plus and Cmd+minus.
     - **Panning:** zoomed in past Fit, scroll pans the view and pinch zooms it. Dragging still moves the person, and the Size slider still resizes them; at Fit, scroll and pinch resize as now. The hint under "Position" says which applies.
   - Tests: the zoom readout and buttons; Fit keeps the whole picture visible; at 100% the drawn size in screen pixels equals the preset size; zoomed in, scrolling pans rather than resizing.
+
+  **Results (2026-12-05):**
+  - On a Retina MacBook the preview panel is wider than a 1000-pixel preset, so Fit enlarges the picture. The readout now says so: "Fit (138%)" in the end-to-end session. 100% shows it 500 points across, and above 100% each pixel is a sharp square.
+  - The preview is rendered at its on-screen size in real pixels, up to the preset's size (it was always 800).
+  - The worker loads the selected photo and its mask at full size. A request for that copy goes ahead of anything else waiting, and only the latest one counts, so selecting a photo during a big batch still sharpens it at once. Drafts while dragging or resizing the window still use the 1,280-pixel copy.
+  - egui's own Cmd + and Cmd - (which zoom the whole window) are turned off, so they zoom the preview instead.
+  - The checkerboard behind transparent pictures only paints the visible part, so 800% stays quick.
+  - Tests: two UI tests on a Retina-scale window (sizes at Fit and 100%, the readout, + and -, Cmd 0; scrolling pans when zoomed and resizes when fitted), and one worker test of the request order. The end-to-end session now runs at Retina scale, waits for the full-size copy, and screenshots Fit and 200%. Its peak memory is 2.4 GB (2.3 GB before), as only one full-size photo is held.
 
 - [ ] **11. Export sizes you can see.**
   - "Extra sizes" exists, but only as a text field inside Export options, so it's easy to miss.

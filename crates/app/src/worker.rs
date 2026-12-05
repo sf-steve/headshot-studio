@@ -1,6 +1,7 @@
 //! A background thread that owns the model and does the slow work, so the window never
 //! freezes. Requests are handled in the order they arrive.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
@@ -20,6 +21,9 @@ pub enum Request {
     Prepare(PathBuf),
     /// Render photos at full size and save them.
     Export(Box<ExportBatch>),
+    /// Load the selected photo and its mask at full size, for a sharp preview. Handled
+    /// before anything else waiting, and only the latest one counts.
+    Detail(PathBuf),
 }
 
 pub struct ExportBatch {
@@ -61,6 +65,10 @@ pub enum Reply {
     ExportFinished {
         written: Vec<PathBuf>,
         failed: Vec<(PathBuf, String)>,
+    },
+    Detail {
+        path: PathBuf,
+        result: Result<Box<Reduced>, String>,
     },
 }
 
@@ -105,17 +113,25 @@ pub fn spawn(
         // the model failed to load.
         let mut reported = masks.device();
         let mut reported_failure = masks.failure().is_some();
+        // Requests that have arrived but not been handled yet.
+        let mut waiting = VecDeque::new();
         loop {
-            let request = match request_rx.recv_timeout(unload_after) {
-                Ok(request) => request,
-                Err(RecvTimeoutError::Timeout) => {
-                    if masks.rest() {
-                        send(Reply::ModelResting);
-                        reported = None;
+            if waiting.is_empty() {
+                match request_rx.recv_timeout(unload_after) {
+                    Ok(request) => waiting.push_back(request),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if masks.rest() {
+                            send(Reply::ModelResting);
+                            reported = None;
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(RecvTimeoutError::Disconnected) => break, // the window has closed
                 }
-                Err(RecvTimeoutError::Disconnected) => break, // the window has closed
+            }
+            waiting.extend(request_rx.try_iter());
+            let Some(request) = next_request(&mut waiting) else {
+                continue;
             };
             match request {
                 Request::Prepare(path) => {
@@ -136,6 +152,10 @@ pub fn spawn(
                         });
                     }
                     send(Reply::ExportFinished { written, failed });
+                }
+                Request::Detail(path) => {
+                    let result = detail(&path, &mut masks).map(Box::new);
+                    send(Reply::Detail { path, result });
                 }
             }
             // The model may have been loaded again, or moved from the GPU to the CPU.
@@ -229,6 +249,32 @@ impl Masks {
     }
 }
 
+/// The next request to handle: the latest `Detail` if there is one (the person is
+/// looking at that photo now, and older ones are for photos they've moved past),
+/// otherwise the oldest request.
+fn next_request(waiting: &mut VecDeque<Request>) -> Option<Request> {
+    let latest = waiting
+        .iter()
+        .rposition(|request| matches!(request, Request::Detail(_)));
+    let Some(latest) = latest else {
+        return waiting.pop_front();
+    };
+    let request = waiting.remove(latest);
+    waiting.retain(|request| !matches!(request, Request::Detail(_)));
+    request
+}
+
+/// The photo and its mask at full size.
+fn detail(path: &Path, masks: &mut Masks) -> Result<Reduced, String> {
+    let photo = load(path).map_err(|e| e.to_string())?;
+    let mask = masks.get(path, &photo)?;
+    Ok(Reduced {
+        photo,
+        mask,
+        factor: 1.0,
+    })
+}
+
 fn prepare(path: &Path, masks: &mut Masks) -> Result<Prepared, String> {
     let photo = load(path).map_err(|e| e.to_string())?;
     let mask = masks.get(path, &photo)?;
@@ -268,4 +314,30 @@ fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec
         written.push(output.target.clone());
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path_of(request: &Request) -> &Path {
+        match request {
+            Request::Prepare(path) | Request::Detail(path) => path,
+            Request::Export(_) => Path::new("export"),
+        }
+    }
+
+    #[test]
+    fn the_latest_detail_goes_first_and_older_ones_are_dropped() {
+        let mut waiting = VecDeque::from([
+            Request::Prepare("a".into()),
+            Request::Detail("old".into()),
+            Request::Prepare("b".into()),
+            Request::Detail("new".into()),
+        ]);
+        let order: Vec<PathBuf> = std::iter::from_fn(|| next_request(&mut waiting))
+            .map(|request| path_of(&request).to_owned())
+            .collect();
+        assert_eq!(order, [Path::new("new"), Path::new("a"), Path::new("b")]);
+    }
 }

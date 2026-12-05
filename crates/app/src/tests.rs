@@ -38,9 +38,15 @@ fn wait_until(
 }
 
 fn studio_without_model(dir: &Path) -> Harness<'static, Studio> {
+    studio_at_scale(dir, 1.0)
+}
+
+/// As `studio_without_model`, on a screen with `pixels_per_point` (2.0 for Retina).
+fn studio_at_scale(dir: &Path, pixels_per_point: f32) -> Harness<'static, Studio> {
     let dir = dir.to_owned();
     Harness::builder()
         .with_size(WINDOW)
+        .with_pixels_per_point(pixels_per_point)
         .build_eframe(move |cc| {
             Studio::new(
                 &cc.egui_ctx,
@@ -114,6 +120,126 @@ fn adds_each_photo_once_skips_other_files_and_lists_failures() {
     harness.get_by_label("broken.jpg");
     harness.get_by_label_contains("Failed:");
     harness.get_by_label("This photo couldn't be opened.");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Adds a made-up photo of a person, already prepared, so the preview can be tested
+/// without the model. Its file doesn't exist, so a full-size copy never arrives.
+fn add_person(harness: &mut Harness<'_, Studio>) {
+    let inside = |x: f32, y: f32| {
+        let head = ((x - 600.0) / 200.0).powi(2) + ((y - 450.0) / 260.0).powi(2) <= 1.0;
+        let body = y > 700.0 && (x - 600.0).abs() < 110.0 + (y - 700.0) * 1.5;
+        head || body
+    };
+    let mask = headshot_core::Mask::from_fn(1200, 1500, |x, y| {
+        image::Luma([if inside(x as f32, y as f32) { 255 } else { 0 }])
+    });
+    let photo = headshot_core::Photo::from_fn(1200, 1500, |x, y| {
+        image::Rgb([230, 120 + (x % 50) as u8, (y % 40) as u8])
+    });
+    let prepared = Prepared {
+        preview: Reduced::new(&photo, &mask, 1280),
+        thumb: Reduced::new(&photo, &mask, 320),
+        subject: headshot_core::analyse(&mask),
+    };
+    let studio = harness.state_mut();
+    studio.items.push(Item {
+        path: PathBuf::from(format!("made-up-person-{}.jpg", studio.items.len())),
+        state: ItemState::Ready(Box::new(prepared)),
+        nudge: Nudge::default(),
+        notes: Vec::new(),
+        thumb: None,
+        thumb_dirty: true,
+    });
+    let last = studio.items.len() - 1;
+    studio.select(last);
+    harness.run_steps(4);
+}
+
+fn scroll_preview(harness: &mut Harness<'_, Studio>, delta: Vec2) {
+    harness.hover_at(PREVIEW_CENTRE);
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(4);
+}
+
+#[test]
+fn the_preview_is_drawn_at_the_size_shown_and_says_how_big() {
+    let dir = temp_dir("zoom");
+    // A Retina screen: two screen pixels per point.
+    let mut harness = studio_at_scale(&dir, 2.0);
+    add_person(&mut harness);
+    let preset = harness.state().current_preset().unwrap().clone();
+    let drawn = |harness: &Harness<'_, Studio>| {
+        let texture = harness
+            .state()
+            .preview
+            .as_ref()
+            .expect("a preview")
+            .resolution();
+        let rect = harness.state().preview_rect.expect("drawn somewhere");
+        (texture, rect)
+    };
+
+    // Fitted: the whole picture is inside the panel, rendered at the size shown in
+    // screen pixels, or at the preset's own size if that's smaller.
+    let (texture, rect) = drawn(&harness);
+    assert!(harness.state().zoom == Zoom::Fit);
+    let shown = (rect.width() * 2.0).round() as usize;
+    assert_eq!(texture[0], shown.min(preset.width as usize));
+    harness.get_by_label_contains("Fit (");
+    let fit_percent = (rect.width() * 2.0 / preset.width as f32 * 100.0).round();
+    harness.get_by_label(&format!("Fit ({fit_percent}%)"));
+
+    // 100%: one exported pixel per screen pixel, so half as many points.
+    click(&mut harness, "100%");
+    let (texture, rect) = drawn(&harness);
+    assert_eq!(harness.state().zoom, Zoom::Scale(1.0));
+    assert!((rect.width() * 2.0 - preset.width as f32).abs() < 0.5);
+    assert_eq!(texture[0], preset.width as usize);
+
+    // + and - step through the zoom levels; Cmd 0 fits again.
+    click(&mut harness, "+");
+    assert_eq!(harness.state().zoom, Zoom::Scale(1.5));
+    click(&mut harness, "-");
+    assert_eq!(harness.state().zoom, Zoom::Scale(1.0));
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    harness.run_steps(3);
+    assert_eq!(harness.state().zoom, Zoom::Fit);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn zoomed_in_scrolling_looks_around_and_fitted_it_resizes_the_person() {
+    let dir = temp_dir("pan");
+    let mut harness = studio_at_scale(&dir, 2.0);
+    add_person(&mut harness);
+
+    // At 400% the picture is far bigger than the panel: scrolling moves the view.
+    harness.state_mut().set_zoom(Zoom::Scale(4.0), Vec2::ZERO);
+    harness.run_steps(3);
+    harness.get_by_label_contains("Zoomed in, scroll looks around");
+    let before = harness.state().preview_rect.unwrap();
+    scroll_preview(&mut harness, vec2(0.0, -120.0));
+    let after = harness.state().preview_rect.unwrap();
+    assert!(
+        after.top() < before.top() - 50.0,
+        "the view should have moved"
+    );
+    assert_eq!(harness.state().items[0].nudge, Nudge::default());
+
+    // Fitted, the same scroll resizes the person instead.
+    harness.state_mut().set_zoom(Zoom::Fit, Vec2::ZERO);
+    harness.run_steps(3);
+    scroll_preview(&mut harness, vec2(0.0, -120.0));
+    assert!(harness.state().items[0].nudge.zoom < 1.0);
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -504,6 +630,8 @@ fn drive_a_batch_session_end_to_end() {
     let presets = scratch.join("presets.json");
     let mut harness = Harness::builder()
         .with_size(WINDOW)
+        // A Retina screen, as on the MacBooks it's used on.
+        .with_pixels_per_point(2.0)
         .wgpu()
         .build_eframe(|cc| {
             Studio::new(
@@ -557,6 +685,25 @@ fn drive_a_batch_session_end_to_end() {
     );
     let nudges: Vec<Nudge> = harness.state().items.iter().map(|i| i.nudge).collect();
     assert!(nudges[1].y > 0.03, "drag didn't move the selected photo");
+
+    // Once still, the preview is drawn from the full-size photo, at real size on screen.
+    let selected = harness.state().items[1].path.clone();
+    wait_until(
+        &mut harness,
+        "the full-size copy",
+        Duration::from_secs(20),
+        |s| s.detail.as_ref().is_some_and(|(path, _)| *path == selected),
+    );
+    harness.run_steps(3);
+    shot(&mut harness, "1b-fitted-full-detail");
+    click(&mut harness, "200%");
+    // Look at the hair at the top of the head: pan so the picture's top is in view.
+    harness.state_mut().pan.y = 10_000.0;
+    harness.run_steps(4);
+    shot(&mut harness, "1c-zoomed-200");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    harness.run_steps(3);
+    assert_eq!(harness.state().zoom, Zoom::Fit);
     assert!(
         nudges
             .iter()

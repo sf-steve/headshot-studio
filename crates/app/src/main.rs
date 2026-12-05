@@ -12,7 +12,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, pos2, vec2,
+    self, Color32, ColorImage, CursorIcon, Rect, Sense, TextureHandle, TextureOptions, Vec2, pos2,
+    vec2,
 };
 use headshot_core::{
     Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, MaskCache,
@@ -22,8 +23,11 @@ use headshot_core::{
 };
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
-/// Long edge of the rendered preview, in pixels.
-const PREVIEW_EDGE: u32 = 800;
+/// The preview is rendered at the size it's shown, in screen pixels, but no bigger than
+/// the preset itself, and never more than this on its long edge.
+const MAX_PREVIEW_EDGE: u32 = 4096;
+/// Zoom levels for the - and + buttons, in screen pixels per exported pixel.
+const ZOOM_STEPS: [f32; 10] = [0.1, 0.25, 0.33, 0.5, 0.67, 1.0, 1.5, 2.0, 4.0, 8.0];
 /// Long edge of list thumbnails, in pixels (drawn at half that, for sharp Retina display).
 const THUMB_EDGE: u32 = 112;
 /// How long the model stays loaded with nothing to do. Unloading gives its memory back
@@ -90,6 +94,16 @@ enum ModelState {
     /// Unloaded after a quiet spell to free memory; loads again when needed.
     Resting,
     Failed(String),
+}
+
+/// How big the preview is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zoom {
+    /// As big as fits the panel.
+    Fit,
+    /// Screen pixels per exported pixel: 1.0 shows the picture at its real size, so on a
+    /// Retina screen a 1000-pixel picture is 500 points across.
+    Scale(f32),
 }
 
 enum ItemState {
@@ -184,6 +198,19 @@ struct Studio {
     preview_is_draft: bool,
     /// Notes for the selected photo, from its preview render.
     notes: Vec<Note>,
+    zoom: Zoom,
+    /// How far the picture is moved from the middle of the panel, in points (zoomed in).
+    pan: Vec2,
+    /// Screen pixels per exported pixel when the picture fits the panel (last layout).
+    fit_scale: f32,
+    /// Where the picture was last drawn, in points.
+    preview_rect: Option<Rect>,
+    /// The long edge to render the preview at, from the last layout.
+    preview_edge: u32,
+    /// The selected photo at full size, for a sharp preview once it stops moving.
+    detail: Option<(PathBuf, Box<Reduced>)>,
+    /// The photo whose full-size copy was asked for last.
+    detail_requested: Option<PathBuf>,
 
     export: ExportState,
     /// Where the running or last export was written, for its message.
@@ -210,6 +237,8 @@ impl Studio {
         unload_after: Duration,
     ) -> Self {
         let (worker, replies) = worker::spawn(ctx.clone(), model_path, mask_cache, unload_after);
+        // Cmd + and Cmd - zoom the preview, not the whole window.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let (settings, settings_error) = match settings_path.as_deref().map(ExportSettings::load) {
             Some(Err(error)) => (
                 ExportSettings::default(),
@@ -242,6 +271,13 @@ impl Studio {
             moving: false,
             preview_is_draft: false,
             notes: Vec::new(),
+            zoom: Zoom::Fit,
+            pan: Vec2::ZERO,
+            fit_scale: 1.0,
+            preview_rect: None,
+            preview_edge: 0,
+            detail: None,
+            detail_requested: None,
             export: ExportState::Idle,
             export_folder: None,
             settings,
@@ -639,6 +675,14 @@ impl Studio {
                         self.preview_dirty = true;
                     }
                 }
+                Reply::Detail { path, result } => {
+                    // Without it the preview carries on from the reduced copy.
+                    let selected = self.selected_item().map(|item| &item.path);
+                    if let (Ok(copy), Some(true)) = (result, selected.map(|p| *p == path)) {
+                        self.detail = Some((path, copy));
+                        self.preview_dirty = true;
+                    }
+                }
                 Reply::ExportProgress { done, total } => {
                     self.export = ExportState::Running { done, total };
                 }
@@ -701,24 +745,36 @@ impl Studio {
         };
         self.preview_dirty = false;
         self.preview_is_draft = quality == Quality::Draft;
+        let edge = if self.preview_edge == 0 {
+            THUMB_EDGE // not laid out yet
+        } else {
+            self.preview_edge
+        };
         let drawn = self.selected_item().and_then(|item| {
             let prepared = item.prepared()?;
-            self.draw(
-                prepared,
-                &prepared.preview,
-                item.nudge,
-                PREVIEW_EDGE,
-                quality,
-            )
+            // The full-size photo once it's here and the photo is still; the reduced copy
+            // while it moves, since that has to keep up with the mouse.
+            let copy = match &self.detail {
+                Some((path, detail)) if *path == item.path && quality == Quality::Final => detail,
+                _ => &prepared.preview,
+            };
+            self.draw(prepared, copy, item.nudge, edge, quality)
         });
+        // Past 100%, show each pixel as a sharp square rather than smoothing it.
+        let options = match self.zoom {
+            Zoom::Scale(scale) if scale > 1.0 => TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                ..TextureOptions::LINEAR
+            },
+            _ => TextureOptions::LINEAR,
+        };
         match drawn {
             Some((image, notes)) => {
                 self.notes = notes;
                 match &mut self.preview {
-                    Some(texture) => texture.set(image, TextureOptions::LINEAR),
+                    Some(texture) => texture.set(image, options),
                     None => {
-                        self.preview =
-                            Some(ctx.load_texture("preview", image, TextureOptions::LINEAR));
+                        self.preview = Some(ctx.load_texture("preview", image, options));
                     }
                 }
             }
@@ -1343,7 +1399,12 @@ impl Studio {
             ui.small("Select a photo to adjust it.");
             return;
         };
-        ui.small("Drag the preview to move; scroll or pinch to resize.");
+        ui.small(if self.zoom == Zoom::Fit {
+            "Drag the preview to move; scroll or pinch to resize."
+        } else {
+            "Drag the preview to move. Zoomed in, scroll looks around and pinch zooms; \
+             resize with Size."
+        });
         let mut nudge = item.nudge;
         let mut changed = false;
         changed |= ui
@@ -1617,29 +1678,142 @@ impl Studio {
         }
     }
 
+    /// Screen pixels per exported pixel at `zoom`.
+    fn scale_of(&self, zoom: Zoom) -> f32 {
+        match zoom {
+            Zoom::Fit => self.fit_scale,
+            Zoom::Scale(scale) => scale,
+        }
+    }
+
+    /// Zooms the preview, keeping the point `focus` (from the middle of the panel, in
+    /// points) where it is on screen.
+    fn set_zoom(&mut self, zoom: Zoom, focus: Vec2) {
+        let zoom = match zoom {
+            Zoom::Scale(scale) => Zoom::Scale(scale.clamp(ZOOM_STEPS[0], ZOOM_STEPS[9])),
+            Zoom::Fit => Zoom::Fit,
+        };
+        let change = self.scale_of(zoom) / self.scale_of(self.zoom);
+        if change.is_finite() {
+            self.pan = focus - (focus - self.pan) * change;
+        }
+        if zoom == Zoom::Fit {
+            self.pan = Vec2::ZERO;
+        }
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.preview_dirty = true;
+        }
+    }
+
+    /// The next zoom level in or out (`direction` 1 or -1) from the current one.
+    fn zoom_step(&self, direction: i32) -> Zoom {
+        let now = self.scale_of(self.zoom);
+        let next = if direction > 0 {
+            ZOOM_STEPS.iter().find(|&&step| step > now * 1.01)
+        } else {
+            ZOOM_STEPS.iter().rev().find(|&&step| step < now * 0.99)
+        };
+        Zoom::Scale(next.copied().unwrap_or(now))
+    }
+
+    fn zoom_text(&self) -> String {
+        match self.zoom {
+            Zoom::Fit => format!("Fit ({:.0}%)", self.fit_scale * 100.0),
+            Zoom::Scale(scale) => format!("{:.0}%", scale * 100.0),
+        }
+    }
+
+    /// Fit, 100%, 200%, - and +, above the preview.
+    fn zoom_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let mut zoom = self.zoom;
+            if ui
+                .selectable_label(zoom == Zoom::Fit, "Fit")
+                .on_hover_text("Show the whole picture (Cmd 0)")
+                .clicked()
+            {
+                zoom = Zoom::Fit;
+            }
+            if ui
+                .selectable_label(zoom == Zoom::Scale(1.0), "100%")
+                .on_hover_text("One exported pixel to one screen pixel (Cmd 1)")
+                .clicked()
+            {
+                zoom = Zoom::Scale(1.0);
+            }
+            if ui
+                .selectable_label(zoom == Zoom::Scale(2.0), "200%")
+                .on_hover_text("Each exported pixel as a sharp 2 x 2 square")
+                .clicked()
+            {
+                zoom = Zoom::Scale(2.0);
+            }
+            if ui.button("-").on_hover_text("Zoom out (Cmd -)").clicked() {
+                zoom = self.zoom_step(-1);
+            }
+            if ui.button("+").on_hover_text("Zoom in (Cmd +)").clicked() {
+                zoom = self.zoom_step(1);
+            }
+            ui.label(self.zoom_text()).on_hover_text(
+                "Exported pixels shown per screen pixel. Below 100% the preview is \
+                 smaller than the file; above it, pixels are enlarged as squares.",
+            );
+            if zoom != self.zoom {
+                self.set_zoom(zoom, Vec2::ZERO);
+            }
+        });
+    }
+
     fn preview_area(&mut self, ui: &mut egui::Ui) {
-        let Some(texture) = &self.preview else {
-            let message = match self.selected_item().map(|item| &item.state) {
-                None => "Add photos, or drop them here.",
-                Some(ItemState::Waiting) => "Finding the person…",
-                Some(ItemState::Failed(_)) => "This photo couldn't be opened.",
-                Some(ItemState::Ready(_)) => "Nothing to show for this photo.",
-            };
-            ui.centered_and_justified(|ui| ui.label(message));
+        self.zoom_bar(ui);
+        let view = ui.available_rect_before_wrap().shrink(12.0);
+        let response = ui.allocate_rect(view, Sense::click_and_drag());
+        let message = match self.selected_item().map(|item| &item.state) {
+            None => "Add photos, or drop them here.",
+            Some(ItemState::Waiting) => "Finding the person…",
+            Some(ItemState::Failed(_)) => "This photo couldn't be opened.",
+            Some(ItemState::Ready(_)) => "Nothing to show for this photo.",
+        };
+        let Some(canvas) = self
+            .current_preset()
+            .map(|preset| vec2(preset.width as f32, preset.height as f32))
+        else {
+            ui.put(view, egui::Label::new(message));
             return;
         };
 
-        // Fit the preview into the panel, keeping its shape.
-        let available = ui.available_size() - vec2(24.0, 24.0);
-        let [tw, th] = texture.resolution().map(|v| v as f32);
-        let fit = (available.x / tw).min(available.y / th);
-        let size = vec2(tw * fit, th * fit);
-        let (rect, response) = ui
-            .centered_and_justified(|ui| ui.allocate_exact_size(size, Sense::click_and_drag()))
-            .inner;
+        // The picture's size on screen, in points, and where it sits.
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let fit = (view.width() / canvas.x)
+            .min(view.height() / canvas.y)
+            .max(0.0);
+        self.fit_scale = fit * pixels_per_point;
+        let points_per_pixel = self.scale_of(self.zoom) / pixels_per_point;
+        let size = canvas * points_per_pixel;
+        let room = ((size - view.size()) / 2.0).max(Vec2::ZERO);
+        self.pan = self.pan.clamp(-room, room);
+        let rect = Rect::from_center_size(view.center() + self.pan, size);
+        self.preview_rect = Some(rect);
 
-        let painter = ui.painter_at(rect);
-        paint_checkerboard(&painter, rect);
+        // Render at the size shown, in screen pixels, up to the preset's own size. While
+        // the size is changing (the window being resized), draw quick drafts.
+        let shown = (size.max_elem() * pixels_per_point).round() as u32;
+        let edge = shown
+            .min(canvas.max_elem() as u32)
+            .clamp(16, MAX_PREVIEW_EDGE);
+        if edge != self.preview_edge {
+            self.preview_edge = edge;
+            self.preview_dirty = true;
+            self.moving |= self.preview.is_some();
+        }
+
+        let Some(texture) = &self.preview else {
+            ui.put(view, egui::Label::new(message));
+            return;
+        };
+        let painter = ui.painter_at(view);
+        paint_checkerboard(&painter, rect, view);
         painter.image(
             texture.id(),
             rect,
@@ -1658,17 +1832,29 @@ impl Studio {
         };
         let mut changed = false;
         let drag = response.drag_delta();
-        if drag != egui::Vec2::ZERO {
+        if drag != Vec2::ZERO {
             nudge.x += drag.x / rect.width();
             nudge.y += drag.y / rect.height();
             changed = true;
         }
         if response.hovered() {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let factor = pinch * (scroll * 0.002).exp();
-            if (factor - 1.0).abs() > f32::EPSILON {
-                nudge.zoom = (nudge.zoom * factor).clamp(0.5, 2.0);
-                changed = true;
+            let (scroll, pinch, pointer) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+            if self.zoom == Zoom::Fit {
+                // Fitted: scroll and pinch resize the person.
+                let factor = pinch * (scroll.y * 0.002).exp();
+                if (factor - 1.0).abs() > f32::EPSILON {
+                    nudge.zoom = (nudge.zoom * factor).clamp(0.5, 2.0);
+                    changed = true;
+                }
+            } else {
+                // Zoomed: scroll looks around, and pinch zooms the view at the pointer.
+                self.pan += scroll;
+                if (pinch - 1.0).abs() > f32::EPSILON {
+                    let focus = pointer.map_or(Vec2::ZERO, |p| p - view.center());
+                    let scale = self.scale_of(self.zoom) * pinch;
+                    self.set_zoom(Zoom::Scale(scale), focus);
+                }
             }
         }
         if changed {
@@ -1676,8 +1862,49 @@ impl Studio {
         }
     }
 
+    /// Asks the worker for the selected photo at full size once it's ready, and lets go of
+    /// the full-size copy of any other photo.
+    fn request_detail(&mut self) {
+        let selected = self
+            .selected_item()
+            .filter(|item| item.prepared().is_some())
+            .map(|item| item.path.clone());
+        if self.detail.as_ref().map(|(path, _)| path) != selected.as_ref() {
+            self.detail = None;
+        }
+        if let Some(path) = selected.filter(|path| self.detail_requested.as_ref() != Some(path)) {
+            let _ = self.worker.send(Request::Detail(path.clone()));
+            self.detail_requested = Some(path);
+        }
+    }
+
     /// Up and down arrows move through the list when no control has the keyboard.
     fn keyboard(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let (fit, actual, zoom_in, zoom_out) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::Num0),
+                i.consume_key(Modifiers::COMMAND, Key::Num1),
+                i.consume_key(Modifiers::COMMAND, Key::Plus)
+                    | i.consume_key(Modifiers::COMMAND, Key::Equals),
+                i.consume_key(Modifiers::COMMAND, Key::Minus),
+            )
+        });
+        let zoom = if fit {
+            Some(Zoom::Fit)
+        } else if actual {
+            Some(Zoom::Scale(1.0))
+        } else if zoom_in {
+            Some(self.zoom_step(1))
+        } else if zoom_out {
+            Some(self.zoom_step(-1))
+        } else {
+            None
+        };
+        if let Some(zoom) = zoom {
+            self.set_zoom(zoom, Vec2::ZERO);
+        }
+
         if self.items.is_empty() || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
@@ -1701,6 +1928,7 @@ impl eframe::App for Studio {
         let ctx = ui.ctx().clone();
         self.poll();
         self.keyboard(&ctx);
+        self.request_detail();
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -1741,18 +1969,24 @@ impl eframe::App for Studio {
     }
 }
 
-fn paint_checkerboard(painter: &egui::Painter, rect: Rect) {
+/// Grey squares behind the picture, showing through where it's transparent. Only the
+/// part inside `visible` is painted, so a picture zoomed far in stays quick to draw.
+fn paint_checkerboard(painter: &egui::Painter, rect: Rect, visible: Rect) {
     const CELL: f32 = 12.0;
-    painter.rect_filled(rect, 0.0, Color32::from_gray(205));
-    let (cols, rows) = (
-        (rect.width() / CELL).ceil() as i32,
-        (rect.height() / CELL).ceil() as i32,
-    );
-    for row in 0..rows {
-        for col in (row % 2..cols).step_by(2) {
-            let min = rect.min + vec2(col as f32 * CELL, row as f32 * CELL);
-            let cell = Rect::from_min_size(min, vec2(CELL, CELL)).intersect(rect);
-            painter.rect_filled(cell, 0.0, Color32::from_gray(175));
+    let shown = rect.intersect(visible);
+    if !shown.is_positive() {
+        return;
+    }
+    painter.rect_filled(shown, 0.0, Color32::from_gray(205));
+    let first = ((shown.min - rect.min) / CELL).floor();
+    let last = ((shown.max - rect.min) / CELL).ceil();
+    for row in first.y as i32..last.y as i32 {
+        for col in first.x as i32..last.x as i32 {
+            if (row + col) % 2 == 0 {
+                let min = rect.min + vec2(col as f32, row as f32) * CELL;
+                let cell = Rect::from_min_size(min, vec2(CELL, CELL)).intersect(shown);
+                painter.rect_filled(cell, 0.0, Color32::from_gray(175));
+            }
         }
     }
 }
