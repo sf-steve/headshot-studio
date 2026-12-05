@@ -487,6 +487,30 @@ fn export_options_are_remembered_between_runs() {
 }
 
 #[test]
+fn smallest_png_is_offered_for_png_and_remembered() {
+    let dir = temp_dir("png-size");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    click(&mut harness, "Export options…");
+    click(&mut harness, "Smallest file");
+    click(&mut harness, "Done");
+    harness.get_by_label("PNG in 256 colours, this preset");
+    assert_eq!(harness.state().settings.png_size, PngSize::Smallest);
+    harness.state_mut().save_settings();
+    drop(harness);
+
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+    assert_eq!(harness.state().settings.png_size, PngSize::Smallest);
+    // JPEG has its own quality instead.
+    click(&mut harness, "Export options…");
+    click(&mut harness, "JPEG");
+    assert!(harness.query_by_label("Smallest file").is_none());
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn other_sizes_are_checked_before_they_are_added() {
     let dir = temp_dir("other-sizes");
     let mut harness = studio_without_model(&dir);

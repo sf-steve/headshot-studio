@@ -10,6 +10,7 @@ mod error;
 mod export;
 mod framing;
 mod load;
+mod pngfile;
 mod preset;
 mod reduced;
 mod refine;
@@ -29,6 +30,7 @@ pub use export::{
 };
 pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
 pub use load::load;
+pub use pngfile::{Indexed, PngSize, encode_png, fill_hidden, reduce_colours};
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
 pub use render::{Look, Rendered, Source, render, scaled_size};

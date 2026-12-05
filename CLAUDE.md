@@ -6,7 +6,7 @@ Rely on the compiler, lints, tests and real output images for verification, rath
 
 ## Layout
 
-- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs: loading, saving, name checks, copying background images into `backgrounds/`), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), `ExportSettings` and `plan_outputs` (export.rs: formats, extra sizes, file names, `settings.json`), `SharedPresets` and `PresetLibrary::export_shared`/`import_shared` (share.rs: presets and their images in one zip; it reads untrusted files, so keep its checks), and the batch helpers `photos_in` and `MaskCache` (batch.rs).
+- `crates/core` (`headshot-core`): all image work, with no UI dependencies. `load`, `Segmenter::segment`, `cutout`, `analyse` and `frame` (framing.rs), `compose`, `Backdrop`, `PresetLibrary` (preset.rs: loading, saving, name checks, copying background images into `backgrounds/`), `render` (frame + nudge + compose in one call, used by the app and the CLI; `Quality::Draft` skips edge cleaning for the moving preview), `clean_edges` (refine.rs, edge colour clean-up inside `compose`), `ExportSettings` and `plan_outputs` (export.rs: formats, extra sizes, file names, `settings.json`), `encode_png` and `PngSize` (pngfile.rs: lean full-colour PNGs, or 256 colours through `quantette`; pure Rust on purpose, since `oxipng`'s C library breaks the Windows check), `SharedPresets` and `PresetLibrary::export_shared`/`import_shared` (share.rs: presets and their images in one zip; it reads untrusted files, so keep its checks), and the batch helpers `photos_in` and `MaskCache` (batch.rs).
 - `crates/cli` (`headshot` binary): a thin command line over `core`.
 - `crates/app` (`headshot-studio` binary): the eframe/egui app. It holds no image logic of its own.
 - `assets/`: the app icon. Edit `icon.svg`, then run `scripts/make-icons.sh` (needs Chrome) to render the committed PNGs and `.ico`. `crates/app/build.rs` builds the `.ico` into the Windows .exe (only when building on Windows), and `package-mac.sh` makes the Mac `.icns`.
@@ -47,6 +47,8 @@ cargo run --release -p headshot-cli -- compose <photos...> --preset navy --out-d
 cargo run --release -p headshot-cli -- batch <folder> --preset navy --out-dir out --mask-cache masks
 # several presets, an extra 400px copy, JPEG, a folder per preset:
 cargo run --release -p headshot-cli -- batch <folder> -p navy -p "navy circle" --size 400 --format jpeg --folder-per-preset --out-dir out --mask-cache masks
+# PNGs reduced to 256 colours (about 70% smaller):
+cargo run --release -p headshot-cli -- batch <folder> --preset navy --png smallest --out-dir out --mask-cache masks
 cargo run --release -p headshot-cli --example contact_sheet -- sheet.png 5 240 out/*.png
 ```
 

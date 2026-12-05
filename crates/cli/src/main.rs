@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
     Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Format, Look, Mask, MaskCache, Nudge,
-    Photo, Preset, PresetLibrary, Quality, Segmenter, Source, analyse, cutout, default_model_path,
-    load, photos_in, plan_outputs, render, save_image,
+    Photo, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source, analyse, cutout,
+    default_model_path, load, photos_in, plan_outputs, render, save_image,
 };
 
 #[derive(Parser)]
@@ -132,6 +132,11 @@ struct ExportArgs {
     #[arg(long, value_enum)]
     format: Option<FormatArg>,
 
+    /// PNG colours: full, or smallest (at most 256 colours, like TinyPNG: files about
+    /// 70% smaller, dithered so gradients stay smooth).
+    #[arg(long, value_enum, default_value_t = PngArg::Full)]
+    png: PngArg,
+
     /// JPEG quality, 1 to 100.
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
@@ -159,6 +164,12 @@ enum FormatArg {
     Jpeg,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum PngArg {
+    Full,
+    Smallest,
+}
+
 impl ExportArgs {
     /// The settings these options ask for. `file` is the -o file, if there is one.
     fn settings(&self, file: Option<&Path>) -> Result<ExportSettings> {
@@ -173,6 +184,10 @@ impl ExportArgs {
         };
         let settings = ExportSettings {
             format,
+            png_size: match self.png {
+                PngArg::Full => PngSize::Full,
+                PngArg::Smallest => PngSize::Smallest,
+            },
             jpeg_quality: self.quality,
             jpeg_fill: self.fill,
             extra_sizes: ExportSettings::parse_sizes(

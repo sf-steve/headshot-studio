@@ -5,7 +5,7 @@ A desktop app for consistent, on-brand headshots. Add a folder of photos and it 
 - Runs entirely on your computer: photos never leave it.
 - Frames every photo alike (the same head size and space above the head), with a quick drag to adjust any one of them.
 - Presets for each look: size, square or circle, background, framing. Share them with colleagues as one file.
-- Exports PNG or JPEG, in several presets and sizes at once.
+- Exports PNG or JPEG, in several presets and sizes at once. PNGs can be reduced to 256 colours, like TinyPNG, for files about 70% smaller.
 
 ## Download
 
@@ -53,4 +53,4 @@ Pushing a `v*` tag builds the Mac and Windows downloads on GitHub Actions and cr
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). The BiRefNet model (by Peng Zheng and others; ONNX export from [onnx-community](https://huggingface.co/onnx-community/BiRefNet_512x512-ONNX)) and ONNX Runtime are also MIT-licensed.
+MIT, see [LICENSE](LICENSE). The BiRefNet model (by Peng Zheng and others; ONNX export from [onnx-community](https://huggingface.co/onnx-community/BiRefNet_512x512-ONNX)) and ONNX Runtime are also MIT-licensed; [quantette](https://github.com/Ivordir/Quantette), which reduces PNG colours, is MIT or Apache-2.0.

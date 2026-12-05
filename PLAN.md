@@ -327,16 +327,34 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
   - The summary no longer loads other presets' background images to count them. It used to do that on every frame whenever such a preset was ticked.
   - Tests: one UI test adds sizes through Other size, including refusals and the real shape on a portrait preset. The settings-remembered test ticks sizes. The end-to-end session ticks 300 x 300 and checks the file count before exporting.
 
-- [ ] **12. Smaller PNGs.**
+- [x] **12. Smaller PNGs.**
   - TinyPNG's big saving (2 MB to 500 KB on one headshot) comes from reducing the picture to at most 256 colours, with dithering so gradients don't band. A lossless squeeze alone usually saves 10 to 30%.
-  - Plan: an export option "PNG size", with three choices:
-    - **Standard:** as now.
-    - **Smaller:** lossless. Every pixel is unchanged; the file is recompressed harder, for example with `oxipng`.
-    - **Smallest:** fewer colours, like TinyPNG, then the lossless squeeze.
-  - The CLI gets `--png standard|smaller|smallest`.
-  - Libraries must be MIT-compatible, and the Windows build must keep working. `libimagequant`, which TinyPNG and pngquant are built on, is GPL, so it's out; the candidates are MIT or Apache-licensed quantisers.
-  - Before choosing the defaults, measure on the test photos: file size, time per image, and how it looks on a contact sheet at 100% (gradients, hair, skin). Lossy compression must not show banding on the gradient presets.
-  - Tests: Smaller decodes to exactly the same pixels; Smallest has at most 256 colours and stays close to the original (an average error limit); transparency survives in circle presets.
+  - First plan: an export option "PNG size" with Standard, Smaller (lossless, with `oxipng`) and Smallest (fewer colours, then `oxipng`). Libraries had to be MIT-compatible and keep the Windows build working. `libimagequant`, which pngquant is built on, is GPL, so it was out.
+
+  **Results (2026-12-05):** measured on 16 exports (4 test photos x Navy, Sunrise, Dots and Navy circle, plus two with a transparent background), in a throwaway program outside the repository.
+  - **Lossless:**
+    - `oxipng` saved 17% on opaque pictures (854 to 710 KB, about 0.2 s each), but it builds `libdeflate`, a C library, which can't be compiled for Windows from the Mac (the same reason `zip` uses pure-Rust deflate). So it isn't used.
+    - The `png` crate alone, with its fdeflate encoder, gets close at almost no cost: writing RGB when nothing is transparent saved 13% (854 to 743 KB in 3 ms). zlib levels 3 to 9 were all larger and slower.
+    - For circles, the hidden colour behind transparent pixels is made uniform: each takes the nearest visible colour in its row. That saved 15% (543 to 463 KB, beating `oxipng`'s 516). Using the nearest colour rather than black keeps programs that resize without regard to transparency from drawing dark edges.
+    - Both are free and change nothing visible, so every PNG is now written this way, and a separate "Smaller" choice had nothing left to offer. On all 16 exports: 12,072 KB to 10,572 KB (12% smaller).
+  - **Fewer colours** (`quantette`, MIT or Apache-2.0, pure Rust):
+    - Its k-means with Floyd-Steinberg dithering came closest to the original: average error 0.9 to 1.3 levels out of 255, with smooth gradients and natural skin and teeth at 100%. Its faster Wu method brightened teeth a little.
+    - `exoquant` (MIT) handles transparency but left visible speckle in gradients and a pink cast on lips, and was three times slower.
+    - `quantette` has no transparency, so for circles and transparent backgrounds the code combines:
+      - k-means for solid pixels
+      - up to 32 palette entries for soft edge pixels, by k-means on colour and opacity together, premultiplied so distances match what's seen over any background
+      - one clear entry
+
+      On the circle that halved `exoquant`'s error (0.99 against 2.11).
+    - The palette PNG is written by the `png` crate (unfiltered, zlib level 9). That's about 17% larger than `oxipng` would make it, but still 70% smaller than before: 3,652 KB for the 16 exports, about 65 ms more per file. At 100% the hair against gradients, the dots and the circle edges look the same as full colour.
+  - **Choices:**
+    - Export options, under PNG: "Full colour" (the default) or "Smallest file"
+    - the summary reads "PNG in 256 colours, …"
+    - CLI: `--png full|smallest`
+    - `settings.json`: `"png_size"`
+  - Tests:
+    - core: full colour keeps every visible pixel and writes RGB when opaque; hidden pixels take the nearest visible colour; Smallest has at most 256 colours, is smaller, looks the same (average seen error under 3 levels), and keeps clear, solid and soft pixels as they were; a picture with few colours is kept exactly
+    - UI: the choice is offered only for PNG and remembered
 
 - [ ] **13. Touch-up brushes.** For stray hair, a bit of background the model kept, or something it cut away by mistake.
   - **Tools:** a "Touch up" mode for the selected photo, with:

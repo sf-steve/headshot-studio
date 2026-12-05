@@ -10,7 +10,7 @@ use image::{ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::preset::{config_dir, write_safely};
-use crate::{Color, Error, Preset, Result, scaled_size, slug};
+use crate::{Color, Error, PngSize, Preset, Result, encode_png, scaled_size, slug};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +47,8 @@ pub const DEFAULT_NAME_PATTERN: &str = "{photo}-{preset}";
 #[serde(default)]
 pub struct ExportSettings {
     pub format: Format,
+    /// Full colour, or reduced to 256 colours for much smaller PNG files.
+    pub png_size: PngSize,
     /// JPEG quality, 1 to 100.
     pub jpeg_quality: u8,
     /// What shows through the transparent parts of a JPEG: a circle's corners, or a
@@ -66,6 +68,7 @@ impl Default for ExportSettings {
     fn default() -> Self {
         Self {
             format: Format::Png,
+            png_size: PngSize::Full,
             jpeg_quality: 90,
             jpeg_fill: Color([255, 255, 255]),
             extra_sizes: Vec::new(),
@@ -296,9 +299,17 @@ pub fn save_image(image: &RgbaImage, path: &Path, settings: &ExportSettings) -> 
         source,
     };
     match settings.format {
-        Format::Png => image
-            .save_with_format(path, ImageFormat::Png)
-            .map_err(encode_err),
+        Format::Png => {
+            let bytes = encode_png(image, settings.png_size).map_err(|e| {
+                encode_err(image::ImageError::Encoding(
+                    image::error::EncodingError::new(ImageFormat::Png.into(), e),
+                ))
+            })?;
+            std::fs::write(path, bytes).map_err(|source| Error::Write {
+                path: path.to_owned(),
+                source,
+            })
+        }
         Format::Jpeg => {
             let file = std::fs::File::create(path).map_err(|source| Error::Write {
                 path: path.to_owned(),

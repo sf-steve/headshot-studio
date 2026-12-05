@@ -17,8 +17,8 @@ use eframe::egui::{
 };
 use headshot_core::{
     Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, MaskCache,
-    NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, Preset, PresetLibrary, Quality, Reduced,
-    SharedPresets, Source, default_model_path, is_photo, photos_in, plan_outputs, render,
+    NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PngSize, Preset, PresetLibrary, Quality,
+    Reduced, SharedPresets, Source, default_model_path, is_photo, photos_in, plan_outputs, render,
     scaled_size,
 };
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
@@ -1637,6 +1637,8 @@ impl Studio {
         let mut format = self.settings.format.describe().to_string();
         if self.settings.format == Format::Jpeg {
             format.push_str(&format!(" at quality {}", self.settings.jpeg_quality));
+        } else if self.settings.png_size == PngSize::Smallest {
+            format.push_str(" in 256 colours");
         }
         let mut parts = vec![format];
         parts.push(if presets == 1 {
@@ -1666,6 +1668,16 @@ impl Studio {
             ui.radio_value(&mut settings.format, Format::Png, "PNG");
             ui.radio_value(&mut settings.format, Format::Jpeg, "JPEG");
         });
+        if settings.format == Format::Png {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut settings.png_size, PngSize::Full, "Full colour");
+                ui.radio_value(&mut settings.png_size, PngSize::Smallest, "Smallest file");
+            });
+            ui.small(
+                "Smallest keeps up to 256 colours, like TinyPNG: files about 70% smaller, \
+                 dithered so gradients stay smooth. Full colour keeps every pixel exactly.",
+            );
+        }
         if settings.format == Format::Jpeg {
             ui.add(egui::Slider::new(&mut settings.jpeg_quality, 1..=100).text("Quality"));
             colour_field(ui, "Fill", &mut settings.jpeg_fill);
