@@ -1,5 +1,5 @@
 /target
-/models/*.onnx
+/models/**/*.onnx
 /test-photos/
 /out/
 /masks/
@@ -8,3 +8,4 @@
 .claude/settings.local.json
 CLAUDE.local.md
 /dist/
+/.scratch/
