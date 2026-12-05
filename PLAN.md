@@ -444,10 +444,15 @@ Four improvements on the `enhancements-2` branch, one commit each. Mac signing a
   - Checked with warmed and cooled copies of two test photos in a batch: after evening out, each matches its original by eye.
   - **Limit:** clothing that reflects colour onto the white parts throws the reading. 05.jpg's orange suit reads slightly warm, so that photo is cooled a little (-0.39 on the slider). The slider shows it, and "Reset colour" undoes it.
 
-- [ ] **17. Undo for position and adjustments, and a "Touched up" mark.**
+- [x] **17. Undo for position and adjustments, and a "Touched up" mark.**
   - Cmd Z and Shift Cmd Z undo and redo position, edge and colour changes for the selected photo when not touching up (touching up keeps its own history). A drag, a slider drag or a burst of scrolling is one step.
   - The photo list shows "Touched up" for photos with touch-ups, beside "Adjusted".
   - Tests: UI, a drag undoes in one step and redoes; a slider change undoes; the list shows the mark.
+
+  **Results (2026-12-05):**
+  - Each photo keeps its own history of position, edge and colour (`steps.rs` in the app). A step begins with the first change and ends once the mouse is up and nothing has changed for 0.3 seconds. So a drag, a slider drag or a burst of scrolling is one step, and so is "Use for all photos" or "Even out warmth" (one step for each photo it changed). Pressing Cmd Z ends any step under way first. Up to 200 steps per photo, kept while the app is open.
+  - A new change after undoing clears what could be redone, as in other apps. Cmd Z works straight after dragging a slider.
+  - The list shows "Touched up", or "Adjusted, touched up". "Check this one" still comes first, so a photo with framing notes doesn't show the mark; the left panel still says how many touch-ups it has.
 
 ## After the milestones
 

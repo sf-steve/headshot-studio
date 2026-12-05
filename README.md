@@ -30,7 +30,7 @@ After that it opens normally.
 
 1. **Add photos:** use *Add photos…* or *Add folder…*, or drop them onto the window. Finding the person takes about a second a photo on a recent Mac (a few seconds on Windows).
 2. **Pick a look:** choose a preset. *Edit*, *New* and *Duplicate* change the size, shape, background and framing, and the preview follows as you go.
-3. **Adjust:** photos marked *Check this one* may need a nudge. Drag the preview to move the person, and scroll or pinch to resize. *Touch up* gives brushes to erase or restore parts of the cut-out by hand; zoom in with *100%* or *200%* for fine work. Hold Option to see what's been removed, and check the cut-out on white, black or green to spot stray hair. Each photo's position and touch-ups are kept, and *Reopen last photos* brings back the last batch as you left it.
+3. **Adjust:** photos marked *Check this one* may need a nudge. Drag the preview to move the person, and scroll or pinch to resize. *Touch up* gives brushes to erase or restore parts of the cut-out by hand; zoom in with *100%* or *200%* for fine work. Hold Option to see what's been removed, and check the cut-out on white, black or green to spot stray hair. *Edge* clears a fringe around hair; *Colour* sets brightness and warmth, and *Even out warmth* brings a batch into line. Cmd Z undoes a move or a slider, and Shift Cmd Z redoes it. Each photo's position, adjustments and touch-ups are kept, and *Reopen last photos* brings back the last batch as you left it.
 4. **Export:** *Export all…* saves every photo. *Export options…* chooses PNG or JPEG, extra sizes, more presets and how files are named.
 
 To give colleagues your presets, use *Share presets…*, and send them the file to add with *Import presets…*.

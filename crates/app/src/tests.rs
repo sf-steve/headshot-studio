@@ -166,6 +166,7 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
         thumb: None,
         thumb_dirty: true,
         touch_ups: touch_up::TouchUps::default(),
+        steps: Default::default(),
         unsaved: false,
     });
     let last = studio.items.len() - 1;
@@ -608,6 +609,129 @@ fn warmth_is_evened_out_from_the_measured_casts_and_brightness_shared_by_hand() 
         },
         "the edge is kept"
     );
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn undo(harness: &mut Harness<'_, Studio>) {
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run_steps(3);
+}
+
+fn redo(harness: &mut Harness<'_, Studio>) {
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    harness.run_steps(3);
+}
+
+#[test]
+fn a_drag_a_slider_and_a_burst_of_scrolling_each_undo_in_one_step() {
+    let dir = temp_dir("undo-placing");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    harness.run_steps(3);
+    let placing = |h: &Harness<'_, Studio>| (h.state().items[0].nudge, h.state().items[0].adjust);
+    let start = placing(&harness);
+    assert_eq!(start, (Nudge::default(), Adjust::default()));
+
+    // A drag across many frames.
+    harness.drag_at(PREVIEW_CENTRE);
+    harness.step();
+    for i in 1..=10 {
+        harness.hover_at(PREVIEW_CENTRE + vec2(0.0, 6.0 * i as f32));
+        harness.step();
+    }
+    harness.drop_at(PREVIEW_CENTRE + vec2(0.0, 60.0));
+    harness.run_steps(3);
+    let dragged = placing(&harness);
+    assert!(dragged.0.y > 0.02, "{dragged:?}");
+
+    // A burst of scrolling, a frame apart.
+    harness.hover_at(PREVIEW_CENTRE);
+    for _ in 0..5 {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 30.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+    harness.run_steps(4);
+    let scrolled = placing(&harness);
+    assert!(scrolled.0.zoom > dragged.0.zoom + 0.05, "{scrolled:?}");
+
+    // A slider dragged along.
+    scroll_controls_down(&mut harness);
+    click(&mut harness, "Edge (this photo)");
+    scroll_controls_down(&mut harness);
+    let slider = harness
+        .get_by_role_and_label(Role::Slider, "Tighten edge")
+        .rect();
+    let (from, to) = (slider.left_center() + vec2(4.0, 0.0), slider.center());
+    harness.drag_at(from);
+    harness.step();
+    for i in 1..=8 {
+        harness.hover_at(from.lerp(to, i as f32 / 8.0));
+        harness.step();
+    }
+    harness.drop_at(to);
+    harness.run_steps(3);
+    let tightened = placing(&harness);
+    assert!(tightened.1.tighten > 0.1, "{tightened:?}");
+    assert_eq!(tightened.0, scrolled.0);
+
+    // Back one gesture at a time, then forward again.
+    undo(&mut harness);
+    assert_eq!(placing(&harness), scrolled);
+    undo(&mut harness);
+    assert_eq!(placing(&harness), dragged);
+    undo(&mut harness);
+    assert_eq!(placing(&harness), start);
+    undo(&mut harness);
+    assert_eq!(placing(&harness), start, "nothing further back");
+    redo(&mut harness);
+    assert_eq!(placing(&harness), dragged);
+    redo(&mut harness);
+    assert_eq!(placing(&harness), scrolled);
+
+    // A new change after undoing starts afresh: there's nothing left to redo.
+    harness.state_mut().set_nudge(Nudge::default());
+    harness.run_steps(3);
+    redo(&mut harness);
+    assert_eq!(placing(&harness).0, Nudge::default());
+    undo(&mut harness);
+    assert_eq!(placing(&harness), scrolled);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_list_says_which_photos_are_adjusted_and_touched_up() {
+    let dir = temp_dir("list-marks");
+    let mut harness = studio_without_model(&dir);
+    for _ in 0..4 {
+        add_person(&mut harness);
+    }
+    {
+        let items = &mut harness.state_mut().items;
+        let piece = headshot_core::Edit::RemovePiece { x: 1.0, y: 1.0 };
+        items[1].nudge.y = 0.1;
+        items[2].touch_ups.edits.push(piece.clone());
+        items[3].adjust.warmth = 0.2;
+        items[3].touch_ups.edits.push(piece);
+        for item in items.iter_mut() {
+            item.thumb_dirty = false;
+            item.notes.clear(); // nothing to check, so the marks show
+        }
+    }
+    harness.run_steps(2);
+    for label in ["Ready", "Adjusted", "Touched up", "Adjusted, touched up"] {
+        harness.get_by_label(label);
+    }
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }

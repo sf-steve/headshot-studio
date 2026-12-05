@@ -5,6 +5,7 @@
 // would open behind it. Debug builds keep the console, for error output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod steps;
 mod touch_up;
 mod worker;
 
@@ -22,6 +23,7 @@ use headshot_core::{
     PhotoStore, Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
     default_model_path, is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
+use steps::Steps;
 use touch_up::{Brush, TouchUp, TouchUps, View};
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
@@ -128,6 +130,8 @@ struct Item {
     thumb: Option<TextureHandle>,
     thumb_dirty: bool,
     touch_ups: TouchUps,
+    /// Undo history for its position and adjustments.
+    steps: Steps,
     /// Its settings changed since they were last saved.
     unsaved: bool,
 }
@@ -139,6 +143,18 @@ impl Item {
             nudge: self.nudge,
             adjust: self.adjust,
             edits: self.touch_ups.edits.clone(),
+        }
+    }
+
+    /// How a photo with nothing to check shows in the list.
+    fn ready_status(&self) -> &'static str {
+        let adjusted = self.nudge != Nudge::default() || !self.adjust.is_none();
+        let touched_up = !self.touch_ups.edits.is_empty();
+        match (adjusted, touched_up) {
+            (true, true) => "Adjusted, touched up",
+            (false, true) => "Touched up",
+            (true, false) => "Adjusted",
+            (false, false) => "Ready",
         }
     }
 
@@ -250,6 +266,10 @@ struct Studio {
     batch_unsaved: bool,
     /// What "Even out warmth" did last, shown under it.
     warmth_note: Option<String>,
+    /// A photo's position or adjustments changed this frame.
+    step_changed: bool,
+    /// When they last changed (egui's clock, in seconds).
+    step_changed_at: f64,
 
     export: ExportState,
     /// Where the running or last export was written, for its message.
@@ -335,6 +355,8 @@ impl Studio {
             photo_store,
             photo_save_error: None,
             warmth_note: None,
+            step_changed: false,
+            step_changed_at: 0.0,
             last_batch,
             batch_unsaved: false,
             export: ExportState::Idle,
@@ -681,6 +703,7 @@ impl Studio {
                 thumb: None,
                 thumb_dirty: false,
                 touch_ups: TouchUps::new(saved.edits),
+                steps: Steps::default(),
                 unsaved: false,
             });
             self.batch_unsaved = true;
@@ -754,7 +777,9 @@ impl Studio {
     /// Changes the selected photo's edge and colour adjustments.
     fn set_adjust(&mut self, adjust: Adjust) {
         if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
+            item.begin_step();
             item.adjust = adjust;
+            self.step_changed = true;
             item.unsaved = true;
             item.thumb_dirty = true;
             self.preview_dirty = true;
@@ -770,7 +795,9 @@ impl Studio {
         else {
             return;
         };
+        self.changed_step();
         for item in &mut self.items {
+            item.begin_step();
             item.adjust.tighten = tighten;
             item.adjust.soften = soften;
             item.unsaved = true;
@@ -784,7 +811,9 @@ impl Studio {
         let Some(brightness) = self.selected_item().map(|item| item.adjust.brightness) else {
             return;
         };
+        self.changed_step();
         for item in &mut self.items {
+            item.begin_step();
             item.adjust.brightness = brightness;
             item.unsaved = true;
             item.thumb_dirty = true;
@@ -824,12 +853,14 @@ impl Studio {
                 continue;
             };
             if item.adjust.warmth != warmth {
+                item.begin_step();
                 item.adjust.warmth = warmth;
                 item.unsaved = true;
                 item.thumb_dirty = true;
             }
         }
         self.preview_dirty = true;
+        self.step_changed = true;
         let mut note = format!("Evened out warmth across {measured} photos.");
         if !no_neutral.is_empty() {
             note.push_str(&format!(
@@ -848,7 +879,9 @@ impl Studio {
     /// Changes the selected photo's position adjustment.
     fn set_nudge(&mut self, nudge: Nudge) {
         if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
+            item.begin_step();
             item.nudge = nudge;
+            self.step_changed = true;
             item.unsaved = true;
             item.thumb_dirty = true;
             self.preview_dirty = true;
@@ -2166,12 +2199,7 @@ impl Studio {
                             ItemState::Ready(_) if item.warnings().next().is_some() => {
                                 ("Check this one".into(), Some(ui.visuals().warn_fg_color))
                             }
-                            ItemState::Ready(_)
-                                if item.nudge != Nudge::default() || !item.adjust.is_none() =>
-                            {
-                                ("Adjusted".into(), None)
-                            }
-                            ItemState::Ready(_) => ("Ready".into(), None),
+                            ItemState::Ready(_) => (item.ready_status().to_owned(), None),
                         };
                         let text = egui::RichText::new(status).small();
                         ui.add(
@@ -2425,19 +2453,20 @@ impl Studio {
         if self.items.is_empty() || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if self.touching_up.is_some() {
-            // Shift Cmd Z first: Cmd Z on its own would match it too.
-            let (redo, undo) = ctx.input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
-                    i.consume_key(Modifiers::COMMAND, Key::Z),
-                )
-            });
-            if redo {
-                self.redo();
-            } else if undo {
-                self.undo();
-            }
+        // Shift Cmd Z first: Cmd Z on its own would match it too. Touching up has its
+        // own history; otherwise it's the photo's position, edge and colour.
+        let (redo, undo) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
+                i.consume_key(Modifiers::COMMAND, Key::Z),
+            )
+        });
+        match (self.touching_up.is_some(), redo, undo) {
+            (true, true, _) => self.redo(),
+            (true, false, true) => self.undo(),
+            (false, true, _) => self.redo_placing(),
+            (false, false, true) => self.undo_placing(),
+            _ => {}
         }
         let (up, down) = ctx.input(|i| {
             (
@@ -2512,6 +2541,7 @@ impl eframe::App for Studio {
             ctx.request_repaint();
         }
         self.moving = false;
+        self.end_steps(&ctx);
         let mouse_up = !ctx.input(|i| i.pointer.any_down());
         if self.settings_dirty && mouse_up {
             self.save_settings();
