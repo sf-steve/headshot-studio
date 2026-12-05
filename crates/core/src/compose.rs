@@ -2,7 +2,7 @@ use image::imageops::{self, FilterType};
 use image::{GenericImageView, Rgba, RgbaImage};
 
 use crate::refine::clean_edges;
-use crate::{Backdrop, Mask, Photo, Placement};
+use crate::{Adjust, Backdrop, Mask, Photo, Placement};
 
 /// Width of the neighbourhood used to clean edge colours, as a fraction of the canvas's
 /// long edge (90px on a 1000px canvas, the value from the paper). Relative, so the
@@ -19,6 +19,26 @@ pub enum Quality {
     Draft,
 }
 
+/// How a picture is finished: cut to a circle or not, how carefully, and the photo's own
+/// adjustments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    pub circle: bool,
+    pub quality: Quality,
+    pub adjust: Adjust,
+}
+
+impl Finish {
+    /// No adjustments.
+    pub fn plain(circle: bool, quality: Quality) -> Self {
+        Self {
+            circle,
+            quality,
+            adjust: Adjust::default(),
+        }
+    }
+}
+
 /// Draws the person over the backdrop. A pure function: the same inputs always give
 /// the same image, and nothing here touches the model or the disk.
 pub fn compose(
@@ -27,8 +47,7 @@ pub fn compose(
     backdrop: &Backdrop,
     placement: Placement,
     (width, height): (u32, u32),
-    circle: bool,
-    quality: Quality,
+    finish: Finish,
 ) -> RgbaImage {
     assert_eq!(
         photo.dimensions(),
@@ -37,9 +56,9 @@ pub fn compose(
     );
     let mut canvas = backdrop.render(width, height);
     if let Some(region) = visible_region(photo.dimensions(), placement, width, height) {
-        paste(&mut canvas, photo, mask, placement, region, quality);
+        paste(&mut canvas, photo, mask, placement, region, finish);
     }
-    if circle {
+    if finish.circle {
         cut_circle(&mut canvas);
     }
     canvas
@@ -67,18 +86,20 @@ fn paste(
     mask: &Mask,
     p: Placement,
     (x, y, w, h): (u32, u32, u32, u32),
-    quality: Quality,
+    finish: Finish,
 ) {
     // Resize just the visible part, with a proper filter, then copy it into place.
     let out_w = ((w as f32 * p.scale).round() as u32).max(1);
     let out_h = ((h as f32 * p.scale).round() as u32).max(1);
     let filter = FilterType::Triangle;
     let mut colour = imageops::resize(&*photo.view(x, y, w, h), out_w, out_h, filter);
-    let alpha = imageops::resize(&*mask.view(x, y, w, h), out_w, out_h, filter);
-    if quality == Quality::Final {
+    let mut alpha = imageops::resize(&*mask.view(x, y, w, h), out_w, out_h, filter);
+    let canvas_edge = canvas.width().max(canvas.height());
+    finish.adjust.shape_edge(&mut alpha, canvas_edge);
+    if finish.quality == Quality::Final {
         // Done at output size: far cheaper than at full size, and the same at preview
         // and export scale.
-        let window = canvas.width().max(canvas.height()) as f32 * EDGE_WINDOW;
+        let window = canvas_edge as f32 * EDGE_WINDOW;
         clean_edges(&mut colour, &alpha, window.round() as u32);
     }
 
@@ -174,8 +195,7 @@ mod tests {
             &Backdrop::Solid(NAVY),
             placement,
             (150, 120),
-            false,
-            Quality::Final,
+            Finish::plain(false, Quality::Final),
         );
         assert_eq!(out.dimensions(), (150, 120));
 
@@ -195,8 +215,7 @@ mod tests {
             &Backdrop::Transparent,
             identity(),
             (200, 200),
-            false,
-            Quality::Final,
+            Finish::plain(false, Quality::Final),
         );
         assert_eq!(out.get_pixel(5, 5)[3], 0);
         assert_eq!(out.get_pixel(100, 80).0, [RED[0], RED[1], RED[2], 255]);
@@ -211,8 +230,7 @@ mod tests {
             &Backdrop::Solid(NAVY),
             identity(),
             (200, 200),
-            true,
-            Quality::Final,
+            Finish::plain(true, Quality::Final),
         );
         for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199)] {
             assert_eq!(out.get_pixel(x, y)[3], 0);
@@ -235,8 +253,7 @@ mod tests {
             &Backdrop::Solid(NAVY),
             placement,
             (100, 100),
-            false,
-            Quality::Final,
+            Finish::plain(false, Quality::Final),
         );
         assert!(out.pixels().all(|p| p.0 == [30, 58, 95, 255]));
     }

@@ -159,6 +159,7 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
         path,
         state: ItemState::Ready(Box::new(prepared)),
         nudge: Nudge::default(),
+        adjust: Adjust::default(),
         notes: Vec::new(),
         thumb: None,
         thumb_dirty: true,
@@ -495,6 +496,45 @@ fn a_photo_comes_back_where_it_was_left_and_the_last_batch_can_be_reopened() {
 }
 
 #[test]
+fn edge_settings_can_be_given_to_every_photo_and_reset() {
+    let dir = temp_dir("edge");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    add_person(&mut harness);
+    let tight = Adjust {
+        tighten: 0.6,
+        soften: 0.3,
+    };
+    harness.state_mut().set_adjust(tight);
+    harness.run_steps(3);
+    let adjusts =
+        |h: &Harness<'_, Studio>| h.state().items.iter().map(|i| i.adjust).collect::<Vec<_>>();
+    assert_eq!(adjusts(&harness), [Adjust::default(), tight]);
+    // The made-up person has framing notes, and "Check this one" comes first in the list.
+    // With nothing to check, the adjusted photo says so and the other is just ready.
+    for item in &mut harness.state_mut().items {
+        item.notes.clear();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Adjusted");
+    harness.get_by_label("Ready");
+
+    // The edge controls are folded away until opened.
+    assert!(harness.query_by_label("Use for all photos").is_none());
+    // It's at the foot of the panel: scroll down, open it, and scroll to what it holds.
+    scroll_controls_down(&mut harness);
+    click(&mut harness, "Edge (this photo)");
+    scroll_controls_down(&mut harness);
+
+    click(&mut harness, "Use for all photos");
+    assert_eq!(adjusts(&harness), [tight, tight]);
+    click(&mut harness, "Reset edge");
+    assert_eq!(adjusts(&harness), [tight, Adjust::default()]);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn touch_ups_are_saved_and_come_back_with_the_photo() {
     let dir = temp_dir("keep-touch-ups");
     // A real file, so the photo can be recognised again; the worker can't open it, which
@@ -518,8 +558,34 @@ fn touch_ups_are_saved_and_come_back_with_the_photo() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Scrolls the left panel down with the mouse wheel, as far as it goes.
+fn scroll_controls_down(harness: &mut Harness<'_, Studio>) {
+    harness.hover_at(pos2(150.0, 300.0));
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -1000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(20);
+}
+
 /// Clicks the button (or radio button) with this text, then lets the UI settle.
 fn click(harness: &mut Harness<'_, Studio>, text: &str) {
+    // Scrolled into view first, as a person would: a click lands where the control is on
+    // screen, and the left panel scrolls.
+    // Scrolling is animated, so wait until the control has stopped moving.
+    harness.get_by_label(text).scroll_to_me();
+    let mut at = harness.get_by_label(text).rect();
+    for _ in 0..30 {
+        harness.step();
+        let now = harness.get_by_label(text).rect();
+        if now == at {
+            break;
+        }
+        at = now;
+    }
     harness.get_by_label(text).click();
     harness.run_steps(3);
 }

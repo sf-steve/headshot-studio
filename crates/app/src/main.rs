@@ -17,9 +17,9 @@ use eframe::egui::{
     vec2,
 };
 use headshot_core::{
-    Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, Mask,
-    MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PhotoSettings, PhotoStore,
-    Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
+    Adjust, Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look,
+    Mask, MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PhotoSettings,
+    PhotoStore, Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
     default_model_path, is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
 use touch_up::{Brush, TouchUp, TouchUps, View};
@@ -121,6 +121,8 @@ struct Item {
     path: PathBuf,
     state: ItemState,
     nudge: Nudge,
+    /// Its edge (and colour) adjustments.
+    adjust: Adjust,
     /// Notes from the latest thumbnail render, for the list's warning marks.
     notes: Vec<Note>,
     thumb: Option<TextureHandle>,
@@ -135,6 +137,7 @@ impl Item {
     fn settings(&self) -> PhotoSettings {
         PhotoSettings {
             nudge: self.nudge,
+            adjust: self.adjust,
             edits: self.touch_ups.edits.clone(),
         }
     }
@@ -259,6 +262,8 @@ struct Studio {
     sizes_error: Option<String>,
     /// The export options window is showing.
     options_open: bool,
+    /// How tall the Export section was last frame, to leave room for it.
+    export_height: f32,
 }
 
 impl Studio {
@@ -338,6 +343,7 @@ impl Studio {
             sizes_text: String::new(),
             sizes_error: None,
             options_open: false,
+            export_height: 260.0,
         };
         studio.reload_presets();
         studio
@@ -667,6 +673,7 @@ impl Studio {
                 path,
                 state: ItemState::Waiting,
                 nudge: saved.nudge,
+                adjust: saved.adjust,
                 notes: Vec::new(),
                 thumb: None,
                 thumb_dirty: false,
@@ -741,6 +748,34 @@ impl Studio {
         }
     }
 
+    /// Changes the selected photo's edge and colour adjustments.
+    fn set_adjust(&mut self, adjust: Adjust) {
+        if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
+            item.adjust = adjust;
+            item.unsaved = true;
+            item.thumb_dirty = true;
+            self.preview_dirty = true;
+            self.moving = true;
+        }
+    }
+
+    /// Gives every photo the selected photo's edge settings.
+    fn edge_for_all(&mut self) {
+        let Some(Adjust {
+            tighten, soften, ..
+        }) = self.selected_item().map(|item| item.adjust)
+        else {
+            return;
+        };
+        for item in &mut self.items {
+            item.adjust.tighten = tighten;
+            item.adjust.soften = soften;
+            item.unsaved = true;
+            item.thumb_dirty = true;
+        }
+        self.preview_dirty = true;
+    }
+
     /// Changes the selected photo's position adjustment.
     fn set_nudge(&mut self, nudge: Nudge) {
         if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
@@ -799,8 +834,9 @@ impl Studio {
                     let message = match (written.as_slice(), &self.export_folder) {
                         ([], _) => "Nothing was saved.".to_string(),
                         ([one], _) => format!("Saved {}", file_name(one)),
+                        // The folder's name, not its whole path, which would fill the panel.
                         (many, Some(folder)) => {
-                            format!("Saved {} images to {}", many.len(), folder.display())
+                            format!("Saved {} images to {}", many.len(), file_name(folder))
                         }
                         (many, None) => format!("Saved {} images.", many.len()),
                     };
@@ -823,7 +859,7 @@ impl Studio {
         &self,
         prepared: &Prepared,
         (copy, mask): (&Reduced, &Mask),
-        nudge: Nudge,
+        (nudge, adjust): (Nudge, Adjust),
         edge: u32,
         quality: Quality,
         view: Option<View>,
@@ -839,6 +875,7 @@ impl Studio {
             mask,
             factor: copy.factor,
             subject,
+            adjust,
         };
         let look = Look {
             preset,
@@ -893,7 +930,8 @@ impl Studio {
                 }
                 None => mask,
             };
-            self.draw(prepared, (copy, mask), item.nudge, edge, quality, view)
+            let photo = (item.nudge, item.adjust);
+            self.draw(prepared, (copy, mask), photo, edge, quality, view)
         });
         // Past 100%, show each pixel as a sharp square rather than smoothing it.
         let options = match self.zoom {
@@ -935,7 +973,7 @@ impl Studio {
                 self.draw(
                     prepared,
                     (&prepared.thumb, mask),
-                    item.nudge,
+                    (item.nudge, item.adjust),
                     THUMB_EDGE,
                     Quality::Final,
                     None,
@@ -1038,6 +1076,7 @@ impl Studio {
             .map(|(item, outputs)| ExportJob {
                 photo: item.path.clone(),
                 nudge: item.nudge,
+                adjust: item.adjust,
                 edits: item.touch_ups.edits.clone(),
                 outputs: outputs
                     .into_iter()
@@ -1188,8 +1227,12 @@ impl Studio {
             ui.separator();
         }
         self.touch_up_section(ui);
-        ui.separator();
-        self.export_section(ui);
+        if self.touching_up.is_none() {
+            ui.separator();
+            self.edge_section(ui);
+        }
+        // Room below the last control, so it never sits on the scrolling area's edge.
+        ui.add_space(16.0);
     }
 
     fn photos_section(&mut self, ui: &mut egui::Ui) {
@@ -1340,38 +1383,55 @@ impl Studio {
         {
             self.look_changed();
         }
-        if ui.small_button("Reload presets").clicked() {
-            self.reload_presets();
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    self.library.is_some(),
-                    egui::Button::new("Share presets…").small(),
-                )
-                .on_hover_text("Save every preset, with its images, in one file for colleagues.")
-                .clicked()
-                && let Some(target) = rfd::FileDialog::new()
-                    .set_file_name("headshot-presets.zip")
-                    .add_filter("Shared presets", &["zip"])
-                    .save_file()
-            {
-                self.share_presets_to(&target);
-            }
-            if ui
-                .add_enabled(
-                    self.library.is_some(),
-                    egui::Button::new("Import presets…").small(),
-                )
-                .on_hover_text("Add presets a colleague shared.")
-                .clicked()
-                && let Some(source) = rfd::FileDialog::new()
-                    .add_filter("Shared presets", &["zip"])
-                    .pick_file()
-            {
-                self.import_presets_from(&source);
-            }
-        });
+        // Used now and then, so folded away to keep the panel short.
+        egui::CollapsingHeader::new("Share and import presets")
+            .default_open(false)
+            .show(ui, |ui| {
+                if ui.small_button("Reload presets").clicked() {
+                    self.reload_presets();
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.library.is_some(),
+                            egui::Button::new("Share presets…").small(),
+                        )
+                        .on_hover_text(
+                            "Save every preset, with its images, in one file for colleagues.",
+                        )
+                        .clicked()
+                        && let Some(target) = rfd::FileDialog::new()
+                            .set_file_name("headshot-presets.zip")
+                            .add_filter("Shared presets", &["zip"])
+                            .save_file()
+                    {
+                        self.share_presets_to(&target);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.library.is_some(),
+                            egui::Button::new("Import presets…").small(),
+                        )
+                        .on_hover_text("Add presets a colleague shared.")
+                        .clicked()
+                        && let Some(source) = rfd::FileDialog::new()
+                            .add_filter("Shared presets", &["zip"])
+                            .pick_file()
+                    {
+                        self.import_presets_from(&source);
+                    }
+                });
+                if let Some(library) = &self.library {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(library.path.display().to_string())
+                                .small()
+                                .weak(),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
         if let Some((_, replaced)) = &self.pending_import {
             ui.label(format!(
                 "Importing replaces your {}: {}.",
@@ -1399,16 +1459,6 @@ impl Studio {
                 ui.colored_label(ui.visuals().error_fg_color, problem);
             }
             None => {}
-        }
-        if let Some(library) = &self.library {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(library.path.display().to_string())
-                        .small()
-                        .weak(),
-                )
-                .wrap(),
-            );
         }
     }
 
@@ -1586,19 +1636,24 @@ impl Studio {
         });
         let mut nudge = item.nudge;
         let mut changed = false;
-        changed |= ui
-            .add(egui::Slider::new(&mut nudge.x, -0.5..=0.5).text("Left / right"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut nudge.y, -0.5..=0.5).text("Up / down"))
-            .changed();
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut nudge.zoom, 0.5..=2.0)
-                    .logarithmic(true)
-                    .text("Size"),
-            )
-            .changed();
+        // Dragging does most of this; the sliders are for exact values.
+        egui::CollapsingHeader::new("Exact position")
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(egui::Slider::new(&mut nudge.x, -0.5..=0.5).text("Left / right"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut nudge.y, -0.5..=0.5).text("Up / down"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut nudge.zoom, 0.5..=2.0)
+                            .logarithmic(true)
+                            .text("Size"),
+                    )
+                    .changed();
+            });
         if ui.button("Reset position").clicked() {
             nudge = Nudge::default();
             changed = true;
@@ -1619,6 +1674,45 @@ impl Studio {
                 ui.label(format!("• {}", note.message()));
             }
         }
+    }
+
+    /// Folded away until it's wanted, so the panel stays short.
+    fn edge_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Edge (this photo)")
+            .default_open(false)
+            .show(ui, |ui| self.edge_controls(ui));
+    }
+
+    fn edge_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.selected_item() else {
+            ui.small("Select a photo to adjust its edge.");
+            return;
+        };
+        ui.small("Tighten clears a see-through fringe around hair; soften blurs the edge.");
+        let mut adjust = item.adjust;
+        let mut changed = false;
+        changed |= ui
+            .add(egui::Slider::new(&mut adjust.tighten, 0.0..=1.0).text("Tighten edge"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut adjust.soften, 0.0..=1.0).text("Soften edge"))
+            .changed();
+        if changed {
+            self.set_adjust(adjust);
+        }
+        let several = self.items.len() > 1;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(several, egui::Button::new("Use for all photos"))
+                .on_hover_text("Give every photo this photo's edge settings.")
+                .clicked()
+            {
+                self.edge_for_all();
+            }
+            if ui.button("Reset edge").clicked() {
+                self.set_adjust(Adjust::default());
+            }
+        });
     }
 
     fn export_section(&mut self, ui: &mut egui::Ui) {
@@ -1933,7 +2027,9 @@ impl Studio {
                             ItemState::Ready(_) if item.warnings().next().is_some() => {
                                 ("Check this one".into(), Some(ui.visuals().warn_fg_color))
                             }
-                            ItemState::Ready(_) if item.nudge != Nudge::default() => {
+                            ItemState::Ready(_)
+                                if item.nudge != Nudge::default() || !item.adjust.is_none() =>
+                            {
                                 ("Adjusted".into(), None)
                             }
                             ItemState::Ready(_) => ("Ready".into(), None),
@@ -2241,7 +2337,24 @@ impl eframe::App for Studio {
             .resizable(false)
             .exact_size(300.0)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
+                if self.editor.is_some() {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
+                    return;
+                }
+                // Export is the main action, so it always stays in view: the rest scrolls
+                // in the room left above it (its height is measured each frame).
+                let room = (ui.available_height() - self.export_height).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(room)
+                    .show(ui, |ui| self.controls(ui));
+                let top = ui.cursor().top();
+                ui.separator();
+                self.export_section(ui);
+                let height = ui.cursor().top() - top;
+                if (height - self.export_height).abs() > 0.5 {
+                    self.export_height = height;
+                    ui.ctx().request_repaint();
+                }
             });
         egui::Panel::right("photos")
             .resizable(false)

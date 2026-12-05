@@ -465,6 +465,7 @@ fn run_framed(
             mask: &mask,
             factor: 1.0,
             subject: &subject,
+            adjust: saved.adjust,
         };
         let nudge = nudge.unwrap_or(saved.nudge);
         let mut notes = Vec::new();

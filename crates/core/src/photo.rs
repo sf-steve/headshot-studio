@@ -7,13 +7,14 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::preset::{config_dir, write_safely};
-use crate::{Edit, Error, Nudge, Result};
+use crate::{Adjust, Edit, Error, Nudge, Result};
 
 /// Everything set by hand for one photo. The default is a photo left as it came.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhotoSettings {
     pub nudge: Nudge,
+    pub adjust: Adjust,
     pub edits: Vec<Edit>,
 }
 
@@ -160,6 +161,10 @@ mod tests {
                 x: 0.1,
                 y: -0.05,
                 zoom: 1.2,
+            },
+            adjust: Adjust {
+                tighten: 0.4,
+                soften: 0.2,
             },
             edits: vec![
                 Edit::Erase(Stroke {

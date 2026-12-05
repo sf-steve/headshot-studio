@@ -51,7 +51,7 @@ impl Placement {
 mod tests {
     use super::*;
     use crate::{
-        Backdrop, Color, FramingTargets, Nudge, Quality, ScaleBy, analyse, compose, frame,
+        Backdrop, Color, Finish, FramingTargets, Nudge, Quality, ScaleBy, analyse, compose, frame,
     };
 
     /// A head-and-shoulders silhouette on a 1200x1500 photo, the person painted orange.
@@ -96,8 +96,7 @@ mod tests {
             &backdrop,
             placement,
             (size, size),
-            true,
-            Quality::Final,
+            Finish::plain(true, Quality::Final),
         );
         let reduced = Reduced::new(&photo, &mask, 500);
         assert!(reduced.factor < 0.5);
@@ -107,8 +106,7 @@ mod tests {
             &backdrop,
             placement.for_reduced(reduced.factor),
             (size, size),
-            true,
-            Quality::Final,
+            Finish::plain(true, Quality::Final),
         );
 
         // Same layout: the average difference per channel is tiny.

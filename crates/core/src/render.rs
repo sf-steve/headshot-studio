@@ -1,9 +1,9 @@
 use image::{Luma, RgbaImage};
 
-use crate::compose::{cut_circle, over};
+use crate::compose::{Finish, cut_circle, over};
 use crate::{
-    Backdrop, Mask, Note, Nudge, Photo, Placement, Preset, Quality, ScaleBy, Subject, compose,
-    frame,
+    Adjust, Backdrop, Mask, Note, Nudge, Photo, Placement, Preset, Quality, ScaleBy, Subject,
+    compose, frame,
 };
 
 /// A photo ready to draw.
@@ -15,6 +15,8 @@ pub struct Source<'a> {
     /// Their size relative to the photo the subject was measured on (1.0 for full size).
     pub factor: f32,
     pub subject: &'a Subject,
+    /// The photo's own edge (and later colour) adjustments.
+    pub adjust: Adjust,
 }
 
 /// What to draw it with.
@@ -49,8 +51,11 @@ pub fn render(
         look.backdrop,
         placement.for_reduced(source.factor),
         (width, height),
-        look.preset.circle,
-        quality,
+        Finish {
+            circle: look.preset.circle,
+            quality,
+            adjust: source.adjust,
+        },
     );
     Rendered {
         image,
@@ -104,10 +109,14 @@ pub fn render_touch_up(
         &none,
         at,
         size,
-        false,
-        Quality::Draft,
+        Finish::plain(false, Quality::Draft),
     );
-    let cut_out = compose(source.photo, source.mask, &none, at, size, false, quality);
+    let finish = Finish {
+        circle: false,
+        quality,
+        adjust: source.adjust,
+    };
+    let cut_out = compose(source.photo, source.mask, &none, at, size, finish);
 
     let mut canvas = look.backdrop.render(width, height);
     for ((under, photo), top) in canvas
@@ -163,6 +172,7 @@ mod tests {
             mask: &mask,
             factor: 1.0,
             subject: &subject,
+            adjust: Adjust::default(),
         };
         let preset = Preset {
             name: "Test".into(),
@@ -211,6 +221,75 @@ mod tests {
         assert!(
             distance(ghost, backdrop) < distance(ghost, [40, 200, 60]),
             "faint: {ghost:?}"
+        );
+    }
+
+    #[test]
+    fn edge_adjustments_look_the_same_at_preview_and_export_size() {
+        let photo = Photo::from_fn(400, 500, |x, y| {
+            image::Rgb([(x % 200) as u8, 120, (y % 90) as u8])
+        });
+        // A soft-edged head and shoulders, as the model makes them.
+        let mask = Mask::from_fn(400, 500, |x, y| {
+            let (x, y) = (x as f32, y as f32);
+            let head = ((x - 200.0) / 70.0).powi(2) + ((y - 160.0) / 90.0).powi(2);
+            let body = if y > 250.0 {
+                ((x - 200.0).abs() - 50.0 - (y - 250.0) * 1.5) / 10.0
+            } else {
+                9.0
+            };
+            let inside = (1.0 - (head.sqrt() - 1.0) * 12.0)
+                .min(1.0 - body)
+                .clamp(0.0, 1.0);
+            Luma([(inside * 255.0) as u8])
+        });
+        let subject = analyse(&mask).unwrap();
+        let preset = Preset {
+            name: "Test".into(),
+            width: 600,
+            height: 600,
+            background: crate::Background::Solid {
+                color: Color([0, 177, 64]),
+            },
+            framing: FramingTargets::default(),
+            circle: false,
+        };
+        let backdrop = Backdrop::Solid(Color([0, 177, 64]));
+        let look = Look {
+            preset: &preset,
+            backdrop: &backdrop,
+        };
+        let draw = |adjust: Adjust, size: u32| {
+            let source = Source {
+                photo: &photo,
+                mask: &mask,
+                factor: 1.0,
+                subject: &subject,
+                adjust,
+            };
+            render(source, look, Nudge::default(), (size, size), Quality::Final).image
+        };
+        let adjust = Adjust {
+            tighten: 0.8,
+            soften: 0.8,
+        };
+        let export =
+            image::imageops::resize(&draw(adjust, 600), 300, 300, image::imageops::Triangle);
+        let preview = draw(adjust, 300);
+        let untouched = draw(Adjust::default(), 300);
+        let mean = |a: &RgbaImage, b: &RgbaImage| {
+            let total: u64 = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw())
+                .map(|(x, y)| u64::from(x.abs_diff(*y)))
+                .sum();
+            total as f64 / a.as_raw().len() as f64
+        };
+        assert!(mean(&preview, &untouched) > 0.2, "the adjustment shows");
+        assert!(
+            mean(&preview, &export) < mean(&preview, &untouched) / 2.0,
+            "preview and export agree"
         );
     }
 }

@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Backdrop, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality,
-    Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, render, save_image,
+    Adjust, Backdrop, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset,
+    Quality, Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, render, save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -41,6 +41,7 @@ pub struct ExportBatch {
 pub struct ExportJob {
     pub photo: PathBuf,
     pub nudge: Nudge,
+    pub adjust: Adjust,
     pub edits: Vec<Edit>,
     pub outputs: Vec<ExportOutput>,
 }
@@ -326,6 +327,7 @@ fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec
         mask: &mask,
         factor: 1.0,
         subject: &subject,
+        adjust: job.adjust,
     };
     let mut written = Vec::new();
     for output in &job.outputs {

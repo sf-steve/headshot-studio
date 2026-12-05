@@ -1,6 +1,7 @@
 //! Headshot Studio's image engine. Everything that touches pixels lives here,
 //! so the app, the CLI and the tests all share one implementation.
 
+mod adjust;
 mod backdrop;
 mod batch;
 mod color;
@@ -20,10 +21,11 @@ mod segment;
 mod share;
 mod touchup;
 
+pub use adjust::Adjust;
 pub use backdrop::Backdrop;
 pub use batch::{MaskCache, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
 pub use color::Color;
-pub use compose::{Quality, compose};
+pub use compose::{Finish, Quality, compose};
 pub use cutout::cutout;
 pub use error::{Error, Result};
 pub use export::{

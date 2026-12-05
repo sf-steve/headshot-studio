@@ -409,13 +409,24 @@ Four improvements on the `enhancements-2` branch, one commit each. Mac signing a
   - The batch list (`photos/last-batch.json`) is only written when there are photos, so after "Clear all" the button still offers them. Photos that have since been moved or deleted are left out.
   - CLI, on a real photo with a saved position: the output moved and shrank as saved, and `--nudge-y 0` put it back to the defaults (any of the three flags replaces the whole saved position).
 
-- [ ] **15. Edge controls: tighten and soften.**
+- [x] **15. Edge controls: tighten and soften.**
   - On a contrasting background, a faint light halo shows where the old background clings to the edge of the hair. Brushing that off every photo is tedious.
   - Two sliders for the photo, with "Use for all photos":
     - **Tighten edge** pushes the half-see-through outer ring of the cut-out to fully clear (a levels adjustment on the mask). Solid parts don't move, and fine hair thins rather than vanishing, unlike shrinking the shape.
     - **Soften edge** blurs the mask's edge a little, for a gentler join.
   - Done in `compose`, on the mask at output size, before edge colour cleaning. That's cheap, and the same at preview and export size because the blur is measured against the canvas.
   - Tests: core, tightening clears soft edge pixels and keeps solid ones; softening widens the edge; zero changes nothing; the preview and export agree. Checked on real photos at 100% against the green check background, before and after.
+
+  **Results (2026-12-05):**
+  - What the fringe is: a see-through band a few pixels wide, from the 512 model's mask being scaled up to the photo. On white it shows as grey smudges beside dark hair, on green as a dark-green blur. So levels was the right tool; shrinking the shape wasn't needed.
+  - On 05.jpg (long dark hair), Tighten 0.5 removed the smudge on white and green, 1.0 made the edge crisper still. On 06.jpg (textured hair), full Tighten turned a blurry outline crisp without losing any hair.
+  - `Adjust` (adjust.rs) is saved with the photo and used by the CLI. `compose` now takes a `Finish` (circle, quality, adjustments) rather than more loose arguments; `Source` carries the photo's `Adjust`.
+  - **Left panel:** the Edge section pushed Export off the bottom of an 800-point window. Now:
+    - Export always stays in view below the scrolling part.
+    - Edge, the position sliders ("Exact position") and "Share and import presets" are folded away until opened.
+    - The export message names the folder, not its whole path.
+    - There's space below the last control: a control flush against the bottom edge of the scrolling area didn't take clicks.
+  - The UI test helper scrolls a control into view and waits for it to stop moving before clicking, as a person would.
 
 - [ ] **16. Brightness and warmth, and evening out warmth across a batch.**
   - Photos from different shoots differ in brightness and warmth, which shows side by side.
