@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Downloads a BiRefNet ONNX export (MIT licence) into models/.
+# Downloads a BiRefNet ONNX export (MIT licence) into models/, and the YuNet face model
+# (OpenCV Zoo, MIT licence, 230 KB) that sizes heads by the face.
 #
 #   scripts/fetch-model.sh            # 512x512, half precision (default, ~473 MB):
 #                                     #   about 2 GB of memory at its peak, ~1s a photo
@@ -40,27 +41,31 @@ case "$variant" in
 esac
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-dest="$root/models/$name.onnx"
 mkdir -p "$root/models"
 
 # shasum on macOS, sha256sum on Linux and in Git Bash on Windows.
 sha256_of() {
   if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
-verify() { [ "$(sha256_of "$1")" = "$sha256" ]; }
 
-if [ -f "$dest" ] && verify "$dest"; then
-  echo "Already present: $dest"
-  exit 0
-fi
+# fetch <url> <sha256> <destination>
+fetch() {
+  local url="$1" sha256="$2" dest="$3"
+  if [ -f "$dest" ] && [ "$(sha256_of "$dest")" = "$sha256" ]; then
+    echo "Already present: $dest"
+    return
+  fi
+  echo "Downloading $url ..."
+  curl -fL --progress-bar -o "$dest.part" "$url"
+  if [ "$(sha256_of "$dest.part")" != "$sha256" ]; then
+    echo "Checksum mismatch for $dest.part" >&2
+    exit 1
+  fi
+  mv "$dest.part" "$dest"
+  echo "Saved $dest"
+}
 
-url="https://huggingface.co/$repo/resolve/$rev/onnx/$file"
-echo "Downloading $repo ($variant) ..."
-curl -fL --progress-bar -o "$dest.part" "$url"
-
-if ! verify "$dest.part"; then
-  echo "Checksum mismatch for $dest.part" >&2
-  exit 1
-fi
-mv "$dest.part" "$dest"
-echo "Saved $dest"
+fetch "https://huggingface.co/$repo/resolve/$rev/onnx/$file" "$sha256" "$root/models/$name.onnx"
+fetch "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx" \
+  8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4 \
+  "$root/models/face_detection_yunet_2023mar.onnx"

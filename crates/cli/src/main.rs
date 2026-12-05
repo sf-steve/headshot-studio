@@ -4,10 +4,10 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
-    Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Format, Look, Mask, MaskCache, Nudge,
-    Photo, PhotoSettings, PhotoStore, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source,
-    analyse, apply_edits, cutout, default_model_path, load, photos_in, plan_outputs, render,
-    save_image,
+    Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, FaceDetector, Format, Look, Mask,
+    MaskCache, Nudge, Photo, PhotoSettings, PhotoStore, PngSize, Preset, PresetLibrary, Quality,
+    Segmenter, Source, Subject, analyse, apply_edits, cutout, default_face_model_path,
+    default_model_path, load, photos_in, plan_outputs, render, save_image,
 };
 
 #[derive(Parser)]
@@ -116,6 +116,11 @@ struct Engine {
     /// app's own.
     #[arg(long)]
     photo_settings: Option<PathBuf>,
+
+    /// Size heads from the cut-out alone, without finding the face (set HEADSHOT_FACE_MODEL
+    /// to use another face model).
+    #[arg(long)]
+    no_faces: bool,
 }
 
 #[derive(Args)]
@@ -311,6 +316,9 @@ struct Masks {
     photos: Option<PhotoStore>,
     model_path: PathBuf,
     segmenter: Option<Segmenter>,
+    /// The face model: `None` until it's first needed, then `Some(None)` if it isn't there
+    /// or wasn't wanted.
+    faces: Option<Option<FaceDetector>>,
 }
 
 impl Masks {
@@ -329,6 +337,22 @@ impl Masks {
                 .map(PhotoStore::new),
             model_path,
             segmenter: None,
+            faces: engine.no_faces.then_some(None),
+        }
+    }
+
+    /// The subject with the face found in the photo, which sizes the head; unchanged if
+    /// there's no face model or no face.
+    fn with_face(&mut self, input: &Path, photo: &Photo, subject: Subject) -> Subject {
+        let Some(detector) = self.faces.get_or_insert_with(open_faces) else {
+            return subject;
+        };
+        match detector.find(photo) {
+            Ok(faces) => subject.with_face(&faces, photo.width()),
+            Err(error) => {
+                eprintln!("{}: couldn't look for a face: {error}", input.display());
+                subject
+            }
         }
     }
 
@@ -387,6 +411,26 @@ impl Masks {
             eprintln!("warning: couldn't cache the mask: {error}");
         }
         Ok((photo, mask))
+    }
+}
+
+/// The face model if it's there, saying so if it isn't or won't load.
+fn open_faces() -> Option<FaceDetector> {
+    let path = default_face_model_path();
+    match FaceDetector::open_if_present(&path) {
+        Ok(Some(detector)) => Some(detector),
+        Ok(None) => {
+            eprintln!(
+                "no face model at {}, so heads are sized from the cut-out alone \
+                 (scripts/fetch-model.sh fetches it)",
+                path.display()
+            );
+            None
+        }
+        Err(error) => {
+            eprintln!("couldn't load the face model {}: {error}", path.display());
+            None
+        }
     }
 }
 
@@ -460,6 +504,7 @@ fn run_framed(
             to_check.push(input);
             continue;
         };
+        let subject = masks.with_face(input, &photo, subject);
         let source = Source {
             photo: &photo,
             mask: &mask,

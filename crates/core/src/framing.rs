@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use image::imageops::{self, FilterType};
 
-use crate::{FramingTargets, Mask};
+use crate::{Face, FramingTargets, Mask};
 
 /// Masks are measured at this size (long edge); plenty for framing and much faster.
 const WORKING_SIZE: u32 = 512;
@@ -15,6 +15,14 @@ const THRESHOLD: u8 = 128;
 /// size into a width target when scaling by width. The median over the five solo
 /// milestone 2 test photos; they ranged from 0.80 to 1.00.
 const HEAD_WIDTH_PER_HEIGHT: f32 = 0.93;
+
+/// Head height (top of the hair to the neck) per eye-to-mouth distance: the mean over the
+/// eight milestone 20 test photos with a clear neck, which ranged from 2.77 to 3.24 (the
+/// eye distance and the face's box varied about twice as much).
+const HEAD_PER_EYE_TO_MOUTH: f32 = 3.06;
+/// Eye-to-mouth over eye distance for a believable face; it was 0.83 to 1.03 on the test
+/// photos, and 0.65 for a face cut off by the photo's edge.
+const FACE_SHAPE: std::ops::RangeInclusive<f32> = 0.7..=1.4;
 
 /// A body that falls short of the canvas bottom by at most this share of the canvas height
 /// is moved down to meet it, keeping the head at the preset's size. Any shorter and the
@@ -52,11 +60,65 @@ pub struct Subject {
     /// The mask's size.
     pub width: f32,
     pub height: f32,
+    /// The person's face, if one was found (see `with_face`).
+    pub face: Option<FaceSize>,
+}
+
+/// The measurements of a face that framing uses, in the mask's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSize {
+    /// From between the eyes to the middle of the mouth.
+    pub eye_to_mouth: f32,
+    /// Row of the middle of the face, between the eyes and the mouth.
+    pub centre_y: f32,
 }
 
 impl Subject {
+    /// Top of the head to the neck, as the mask shows it.
     pub fn head_height(&self) -> Option<f32> {
         self.neck.map(|neck| neck - self.top)
+    }
+
+    /// Top of the head to the neck, estimated from the face.
+    pub fn head_height_from_face(&self) -> Option<f32> {
+        self.face
+            .map(|face| face.eye_to_mouth * HEAD_PER_EYE_TO_MOUTH)
+    }
+
+    /// Adds the best of `faces` (found in the photo, best first) that is believable and in
+    /// this subject's head, so framing sizes the head by the face. A face elsewhere (another
+    /// person, a picture on the wall) or cut off by the photo's edge is ignored.
+    pub fn with_face(mut self, faces: &[Face], photo_width: u32) -> Self {
+        let to_mask = self.width / photo_width.max(1) as f32;
+        let (photo_w, photo_h) = (self.width / to_mask, self.height / to_mask);
+        // Without a neck the head's extent is a guess, so allow the upper part of the person.
+        let head_bottom = self
+            .neck
+            .unwrap_or(self.top + 0.6 * (self.bottom - self.top));
+        let half_width = self.head_width / 2.0;
+        self.face = faces
+            .iter()
+            .filter(|face| {
+                let all_inside = face
+                    .points
+                    .iter()
+                    .all(|&[x, y]| (0.0..photo_w).contains(&x) && (0.0..photo_h).contains(&y));
+                let shape = face.eye_to_mouth() / face.eye_distance().max(f32::EPSILON);
+                all_inside && FACE_SHAPE.contains(&shape)
+            })
+            .map(|face| {
+                let [x, y] = face.centre();
+                (x * to_mask, y * to_mask, face.eye_to_mouth() * to_mask)
+            })
+            .find(|&(x, y, _)| {
+                (x - self.head_centre_x).abs() <= half_width
+                    && (self.top..=head_bottom).contains(&y)
+            })
+            .map(|(_, centre_y, eye_to_mouth)| FaceSize {
+                eye_to_mouth,
+                centre_y,
+            });
+        self
     }
 }
 
@@ -125,6 +187,7 @@ pub fn analyse(mask: &Mask) -> Option<Subject> {
         several_people,
         width: full_w as f32,
         height: full_h as f32,
+        face: None,
     })
 }
 
@@ -310,7 +373,7 @@ pub enum ScaleBy {
 pub enum Note {
     /// The top of the head is cut off in the photo.
     TopCropped,
-    /// No neck found; the head size is a guess.
+    /// No face or neck found; the head size is a guess.
     NoNeck,
     /// The requested scaling method wasn't possible; another was used.
     FellBack,
@@ -349,6 +412,8 @@ impl Note {
 pub struct Framing {
     pub placement: Placement,
     pub scaled_by: ScaleBy,
+    /// The head height came from the face rather than the mask's neck.
+    pub by_face: bool,
     pub notes: Vec<Note>,
     /// Canvas point that zooming keeps still: the top centre of the head.
     anchor: (f32, f32),
@@ -444,15 +509,18 @@ pub fn frame(
     if subject.touches_top {
         notes.push(Note::TopCropped);
     }
-    if subject.neck.is_none() {
+    if subject.neck.is_none() && subject.face.is_none() {
         notes.push(Note::NoNeck);
     }
     if subject.several_people {
         notes.push(Note::SeveralPeople);
     }
 
-    // Head height needs a neck and an uncropped top; otherwise fall back to width.
-    let by_height = subject.head_height().filter(|_| !subject.touches_top);
+    // Head height comes from the face, which hair, collars and a cut top don't affect. Without
+    // one it needs a neck and an uncropped top; otherwise fall back to width.
+    let from_face = subject.head_height_from_face();
+    let by_height = from_face.or_else(|| subject.head_height().filter(|_| !subject.touches_top));
+    let by_face = scale_by == ScaleBy::HeadHeight && from_face.is_some();
     let (mut scale, scaled_by) = match (scale_by, by_height) {
         (ScaleBy::HeadHeight, Some(height)) => (head_target / height, ScaleBy::HeadHeight),
         _ => (
@@ -518,6 +586,7 @@ pub fn frame(
     Framing {
         placement,
         scaled_by,
+        by_face,
         notes,
         anchor: (cw / 2.0, offset_y + subject.top * scale),
     }
@@ -989,5 +1058,125 @@ mod tests {
             100.0,
             0.01
         ));
+    }
+
+    /// A level face centred at (x, y), `size` from the eyes to the mouth and between the
+    /// eyes, in photo pixels.
+    fn face_at(x: f32, y: f32, size: f32) -> Face {
+        let half = size / 2.0;
+        Face {
+            score: 0.9,
+            bounds: [x - size, y - 1.5 * size, 2.0 * size, 2.6 * size],
+            points: [
+                [x - half, y - half],
+                [x + half, y - half],
+                [x, y],
+                [x - size / 3.0, y + half],
+                [x + size / 3.0, y + half],
+            ],
+        }
+    }
+
+    #[test]
+    fn a_face_in_the_head_sets_the_head_size() {
+        let subject = analyse(&draw(800, 1000, &[&Figure::standard(400.0)])).unwrap();
+        let by_neck = subject.head_height().unwrap();
+        // A face that makes the head 20% taller than the neck does.
+        let size = 1.2 * by_neck / HEAD_PER_EYE_TO_MOUTH;
+        let subject = subject.with_face(&[face_at(400.0, 330.0, size)], 800);
+        assert!(subject.face.is_some());
+
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        assert!(framing.by_face);
+        assert_eq!(framing.scaled_by, ScaleBy::HeadHeight);
+        let from_face = 1.2 * by_neck * framing.placement.scale;
+        assert!(
+            close(from_face, targets().head_size * CANVAS as f32, 2.0),
+            "the face's head height is {from_face} on the canvas"
+        );
+    }
+
+    #[test]
+    fn faces_outside_the_head_or_cut_off_are_ignored() {
+        let subject = analyse(&draw(800, 1000, &[&Figure::standard(400.0)])).unwrap();
+        let elsewhere = [
+            face_at(700.0, 330.0, 50.0), // beside the head
+            face_at(400.0, 800.0, 50.0), // down on the body
+            face_at(400.0, 980.0, 50.0), // cut off by the bottom edge
+        ];
+        assert_eq!(subject.clone().with_face(&elsewhere, 800).face, None);
+
+        let mut squashed = face_at(400.0, 330.0, 50.0);
+        // The mouth almost level with the eyes: not a believable face.
+        for point in &mut squashed.points[3..] {
+            point[1] -= 40.0;
+        }
+        assert_eq!(subject.clone().with_face(&[squashed], 800).face, None);
+
+        // The best believable face in the head is used, after the others.
+        let mut faces = elsewhere.to_vec();
+        faces.push(face_at(400.0, 330.0, 50.0));
+        let face = subject.with_face(&faces, 800).face.unwrap();
+        assert!(close(face.centre_y, 330.0, 0.01) && close(face.eye_to_mouth, 50.0, 0.01));
+    }
+
+    #[test]
+    fn a_face_found_in_a_larger_photo_is_measured_in_the_masks_pixels() {
+        let subject = analyse(&draw(800, 1000, &[&Figure::standard(400.0)])).unwrap();
+        let face = subject
+            .with_face(&[face_at(800.0, 660.0, 100.0)], 1600)
+            .face
+            .unwrap();
+        assert!(close(face.centre_y, 330.0, 0.01) && close(face.eye_to_mouth, 50.0, 0.01));
+    }
+
+    #[test]
+    fn a_face_sizes_a_head_with_its_top_cut_off() {
+        let figure = Figure {
+            head_top: -60.0,
+            ..Figure::standard(400.0)
+        };
+        let subject = analyse(&draw(800, 1000, &[&figure])).unwrap();
+        assert!(subject.touches_top);
+        let subject = subject.with_face(&[face_at(400.0, 120.0, 70.0)], 800);
+
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        let p = framing.placement;
+        assert!(framing.by_face);
+        assert!(framing.notes.contains(&Note::TopCropped));
+        assert!(!framing.notes.contains(&Note::FellBack));
+        assert!(
+            p.offset_y <= 0.0,
+            "photo top edge is visible at {}",
+            p.offset_y
+        );
+        let head = 70.0 * HEAD_PER_EYE_TO_MOUTH * p.scale;
+        assert!(
+            head >= targets().head_size * CANVAS as f32 - 1.0,
+            "the face's head height is {head} on the canvas"
+        );
+    }
+
+    #[test]
+    fn a_face_stands_in_for_a_missing_neck() {
+        // Only a head, filling the frame down to the bottom edge: no neck to find.
+        let figure = Figure {
+            head_top: 100.0,
+            head_height: 1200.0,
+            ..Figure::standard(400.0)
+        };
+        let subject = analyse(&draw(800, 1000, &[&figure])).unwrap();
+        assert!(subject.neck.is_none());
+        let without = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        assert!(without.notes.contains(&Note::NoNeck));
+
+        let subject = subject.with_face(&[face_at(400.0, 300.0, 60.0)], 800);
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        assert!(framing.by_face);
+        assert!(
+            !framing.notes.contains(&Note::NoNeck) && !framing.notes.contains(&Note::FellBack),
+            "notes: {:?}",
+            framing.notes
+        );
     }
 }

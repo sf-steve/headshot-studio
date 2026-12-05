@@ -4,8 +4,8 @@
 #
 # Then check the draft on the repository's Releases page and publish it. Run it by hand
 # (Actions > release > Run workflow) to build the downloads as artifacts without making a
-# release. The model is fetched from Hugging Face with its pinned checksum and packed in;
-# it never goes into git.
+# release. The models are fetched from Hugging Face with pinned checksums and packed in;
+# they never go into git.
 name: release
 
 on:
@@ -58,7 +58,7 @@ jobs:
           cp target/release/headshot-studio.exe "$folder/Headshot Studio.exe"
           # ONNX Runtime's libraries, if the build linked them dynamically.
           cp target/release/*.dll "$folder/" 2>/dev/null || true
-          cp models/birefnet-512-fp16.onnx "$folder/models/"
+          cp models/birefnet-512-fp16.onnx models/face_detection_yunet_2023mar.onnx "$folder/models/"
           cp LICENSE "$folder/"
           (cd dist && 7z a -tzip -mx=1 "Headshot-Studio-$version-windows.zip" "Headshot Studio")
           ls -l dist

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds "Headshot Studio.app" for Apple Silicon Macs, with the GPU library and the model
+# Builds "Headshot Studio.app" for Apple Silicon Macs, with the GPU library and the models
 # inside, and zips it for a release:
 #
 #   scripts/package-mac.sh        # -> dist/Headshot-Studio-<version>-mac.zip
@@ -14,7 +14,8 @@ cd "$root"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 model="models/birefnet-512-fp16.onnx"
-[ -f "$model" ] || scripts/fetch-model.sh 512
+face_model="models/face_detection_yunet_2023mar.onnx"
+[ -f "$model" ] && [ -f "$face_model" ] || scripts/fetch-model.sh 512
 
 cargo build --release -p headshot-studio
 
@@ -24,7 +25,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resourc
 cp target/release/headshot-studio "$app/Contents/MacOS/"
 # -L: in target/ the library is a link into ort's download cache; copy the file itself.
 cp -L target/release/libwebgpu_dawn.dylib "$app/Contents/Frameworks/"
-cp "$model" "$app/Contents/Resources/models/"
+cp "$model" "$face_model" "$app/Contents/Resources/models/"
 cp LICENSE "$app/Contents/Resources/"
 
 # The icon: every size macOS asks for, from the 1024px render (scripts/make-icons.sh).

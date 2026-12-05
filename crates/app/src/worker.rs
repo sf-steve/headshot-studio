@@ -1,15 +1,15 @@
 //! A background thread that owns the model and does the slow work, so the window never
 //! freezes. Requests are handled in the order they arrive.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Adjust, Backdrop, Cast, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo,
-    Preset, Quality, Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, measure_cast,
-    render, save_image,
+    Adjust, Backdrop, Cast, Device, Edit, ExportSettings, Face, FaceDetector, Look, Mask,
+    MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter, Source, Subject, analyse,
+    apply_edits, default_face_model_path, load, measure_cast, render, save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -119,6 +119,7 @@ pub fn spawn(
             cache: mask_cache,
             model_path,
             model: Model::Resting,
+            faces: Faces::default(),
         };
         match masks.segmenter() {
             Ok(segmenter) => send(Reply::ModelReady(segmenter.device())),
@@ -155,8 +156,8 @@ pub fn spawn(
                     send(Reply::Prepared { path, result });
                 }
                 Request::Measure(path, edits) => {
-                    let result =
-                        touched_up(&path, &edits, &mut masks).map(|(_, mask)| analyse(&mask));
+                    let result = touched_up(&path, &edits, &mut masks)
+                        .map(|(photo, mask)| masks.measure(&path, &photo, &mask));
                     send(Reply::Measured { path, result });
                 }
                 Request::Export(batch) => {
@@ -208,9 +209,54 @@ struct Masks {
     cache: Option<MaskCache>,
     model_path: PathBuf,
     model: Model,
+    faces: Faces,
+}
+
+/// The faces in each photo, found once: touch-ups change the mask, not the photo.
+#[derive(Default)]
+struct Faces {
+    /// The face model: `None` until it's first needed, then `Some(None)` if it isn't
+    /// there, and heads are sized from the mask alone.
+    detector: Option<Option<FaceDetector>>,
+    /// The faces found in each photo, with the photo's size when they were found.
+    found: HashMap<PathBuf, ((u32, u32), Vec<Face>)>,
+}
+
+impl Faces {
+    fn in_photo(&mut self, path: &Path, photo: &Photo) -> &[Face] {
+        let size = photo.dimensions();
+        let stale = self
+            .found
+            .get(path)
+            .is_none_or(|(found_at, _)| *found_at != size);
+        if stale {
+            let detector = self.detector.get_or_insert_with(|| {
+                let path = default_face_model_path();
+                FaceDetector::open_if_present(&path)
+                    .inspect_err(|error| {
+                        eprintln!("couldn't load the face model {}: {error}", path.display());
+                    })
+                    .ok()
+                    .flatten()
+            });
+            // Without a face, the head is sized from the mask, so a failure costs little.
+            let faces = detector
+                .as_mut()
+                .and_then(|detector| detector.find(photo).ok())
+                .unwrap_or_default();
+            self.found.insert(path.to_owned(), (size, faces));
+        }
+        self.found.get(path).map_or(&[], |(_, faces)| faces)
+    }
 }
 
 impl Masks {
+    /// Measures the person in `mask`, with the face found in the photo to size the head.
+    fn measure(&mut self, path: &Path, photo: &Photo, mask: &Mask) -> Option<Subject> {
+        let subject = analyse(mask)?;
+        Some(subject.with_face(self.faces.in_photo(path, photo), photo.width()))
+    }
+
     /// The model, loading it first if it's resting.
     fn segmenter(&mut self) -> Result<&mut Segmenter, String> {
         if matches!(self.model, Model::Resting) {
@@ -300,11 +346,11 @@ fn prepare(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<Prepared, S
     let photo = load(path).map_err(|e| e.to_string())?;
     let mask = masks.get(path, &photo)?;
     let subject = if edits.is_empty() {
-        analyse(&mask)
+        masks.measure(path, &photo, &mask)
     } else {
         let mut touched = mask.clone();
         apply_edits(&mut touched, edits, 1.0);
-        analyse(&touched)
+        masks.measure(path, &photo, &touched)
     };
     let preview = Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE);
     // The preview copy has plenty of pixels to measure on, and is quicker.
@@ -329,7 +375,9 @@ fn touched_up(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<(Photo, 
 /// the first file that can't be written.
 fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec<PathBuf>, String> {
     let (photo, mask) = touched_up(&job.photo, &job.edits, masks)?;
-    let subject = analyse(&mask).ok_or("no person found")?;
+    let subject = masks
+        .measure(&job.photo, &photo, &mask)
+        .ok_or("no person found")?;
     let source = Source {
         photo: &photo,
         mask: &mask,

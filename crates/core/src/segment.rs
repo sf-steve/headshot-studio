@@ -44,31 +44,42 @@ fn square_size(input_name: &str, shape: Option<&[i64]>) -> Result<u32> {
 /// for the 512 model, so the error says where to fetch it to.
 pub fn default_model_path() -> PathBuf {
     let from_env = std::env::var_os("HEADSHOT_MODEL").map(PathBuf::from);
+    let folders = model_folders();
+    let in_folders = folders
+        .iter()
+        .flat_map(|dir| MODEL_FILES.map(|file| dir.join(file)));
+    let fallback = folders.last().map_or_else(
+        || PathBuf::from(MODEL_FILES[0]),
+        |dir| dir.join(MODEL_FILES[0]),
+    );
+    first_existing(from_env.into_iter().chain(in_folders), fallback)
+}
+
+/// The folders models are looked for in, in order: a `models` folder next to the program
+/// (a Windows build, or a copied one), the same in a Mac app bundle's `Contents/Resources`
+/// (the program is in `Contents/MacOS`), then the repository's own `models` folder, where
+/// the fetch scripts put them. The repository's is always last.
+pub(crate) fn model_folders() -> Vec<PathBuf> {
     let program_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_owned()));
-    // Beside the program (Windows, or a copied build), then in a Mac app bundle's
-    // Contents/Resources (the program is in Contents/MacOS).
     let beside_program = program_dir
         .iter()
         .flat_map(|dir| [dir.join("models"), dir.join("../Resources/models")]);
     let in_repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let folders = beside_program.chain([in_repository.clone()]);
-    let in_folders = folders.flat_map(|dir| MODEL_FILES.map(|file| dir.join(file)));
-    first_existing(
-        from_env.into_iter().chain(in_folders),
-        in_repository.join(MODEL_FILES[0]),
-    )
+    beside_program.chain([in_repository]).collect()
 }
 
-/// Model files in order of preference.
 const MODEL_FILES: [&str; 3] = [
     "birefnet-512-fp16.onnx",
     "birefnet-portrait.onnx",
     "birefnet-lite.onnx",
 ];
 
-fn first_existing(candidates: impl IntoIterator<Item = PathBuf>, fallback: PathBuf) -> PathBuf {
+pub(crate) fn first_existing(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    fallback: PathBuf,
+) -> PathBuf {
     candidates
         .into_iter()
         .find(|path| path.is_file())
@@ -198,6 +209,15 @@ fn environment() -> Result<Environment> {
     let environment = ort::init().with_name("headshot-studio").build()?;
     *slot = Some(environment.clone());
     Ok(environment)
+}
+
+/// Loads another model (finding faces) on the CPU, with the same memory settings as
+/// BiRefNet. Fails with `ModelMissing` if the file isn't there.
+pub(crate) fn open_on_cpu(model_path: &Path) -> Result<Session> {
+    if !model_path.exists() {
+        return Err(Error::ModelMissing(model_path.to_owned()));
+    }
+    open(&environment()?, model_path, Device::Cpu)
 }
 
 /// Loads the model for `device`.

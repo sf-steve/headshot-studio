@@ -9,6 +9,7 @@ mod compose;
 mod cutout;
 mod error;
 mod export;
+mod face;
 mod framing;
 mod load;
 mod photo;
@@ -32,7 +33,8 @@ pub use export::{
     DEFAULT_NAME_PATTERN, ExportNames, ExportSettings, Format, MAX_SIZE, MIN_SIZE, NAME_PARTS,
     Output, flatten, plan_outputs, save_image,
 };
-pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
+pub use face::{FACE_MODEL_FILE, FACE_THRESHOLD, Face, FaceDetector, default_face_model_path};
+pub use framing::{FaceSize, Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
 pub use load::load;
 pub use photo::{PhotoSettings, PhotoStore};
 pub use pngfile::{Indexed, PngSize, encode_png, fill_hidden, reduce_colours};
