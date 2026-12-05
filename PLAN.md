@@ -478,6 +478,17 @@ On the `ui-two-scopes` branch.
   - "Even out warmth" is greyed out with a single photo. Copy to says "Copy to N photos", or "Nothing would change" when every other photo already matches.
   - A scrolling area inside the presets window swallowed clicks on Save and Cancel in the UI tests, so the window isn't scrolled; the editor fits from the top of a 560-point window.
 
+- [x] **20. Framing tightly cropped photos** (`tight-crop-framing` branch; 19 is the face restoration spike on its own branch).
+  - A tight photo, cut just below the shoulders, was framed by moving the person down until the body reached the canvas bottom. The test photo (400 x 400, long hair, no neck found, so sized by a hair-and-shoulders width of 264 pixels) ended up with the head top at 54% of the canvas: a small head at the foot of an empty canvas.
+  - **Now**, in `frame`:
+    - A body that's only a little short (up to 8% of the canvas height) is still moved down, so head sizes stay the same across a batch.
+    - Shorter than that, the person is enlarged so the photo runs from the top margin to the canvas bottom, up to twice the preset's head size. Only what's left past that limit is moved down.
+    - The left and right edges are measured separately (`touches_left`, `touches_right` replace `touches_sides`). If a side of the photo that cuts through the person would show, the head moves aside, by up to 12% of the canvas width, to push it off. A photo too narrow to hide both sides is split evenly between them. The new note says "Moved off centre so the photo's cut edges don't show."
+    - "Moved down" is no longer noted for a rounding error of a fraction of a pixel after enlarging.
+  - Tests: a little short is moved down at the same size; well short is enlarged with the top margin kept; very short is enlarged to the limit then moved down; a cut right edge is pushed off by moving the head right; a narrow photo shows the same strip of each cut side. The old move-down test now expects enlarging.
+  - **Results (2026-12-05):** the test photo is enlarged 1.9x past the head-width estimate and fills the canvas from the top margin, with a small shift off centre; it no longer reports a cut edge showing. The four earlier test photos come out unchanged, with no new notes. Her head is larger than the others' in a batch, since the photo itself is that tight; the 2x limit bounds it.
+  - Seen along the way: with long hair hiding the neck, the head is sized by hair and shoulder width, which makes it too small. YuNet (MIT, 230 KB, from milestone 19) finds the eyes reliably and could size heads by face instead. Not done here.
+
 ## After the milestones
 
 ### GPU inference (2026-12-04)

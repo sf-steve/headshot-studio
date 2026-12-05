@@ -16,6 +16,17 @@ const THRESHOLD: u8 = 128;
 /// milestone 2 test photos; they ranged from 0.80 to 1.00.
 const HEAD_WIDTH_PER_HEIGHT: f32 = 0.93;
 
+/// A body that falls short of the canvas bottom by at most this share of the canvas height
+/// is moved down to meet it, keeping the head at the preset's size. Any shorter and the
+/// person is enlarged instead, which keeps the top margin: moving a tightly cropped photo
+/// down left a small head at the foot of an empty canvas.
+const MAX_DROP: f32 = 0.08;
+/// The most the person is enlarged past the preset's head size to fill the canvas.
+const MAX_ENLARGE: f32 = 2.0;
+/// The furthest the head is moved off centre, as a share of the canvas width, to keep a
+/// cut edge of the photo off the canvas.
+const MAX_ASIDE: f32 = 0.12;
+
 /// Measurements of the main subject, in the mask's own pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subject {
@@ -32,8 +43,10 @@ pub struct Subject {
     pub neck: Option<f32>,
     /// The head touches the top of the photo, so its real top is unknown.
     pub touches_top: bool,
-    /// The subject reaches the photo's left or right edge.
-    pub touches_sides: bool,
+    /// The subject reaches the photo's left edge.
+    pub touches_left: bool,
+    /// The subject reaches the photo's right edge.
+    pub touches_right: bool,
     /// The head band looks like more than one head side by side.
     pub several_people: bool,
     /// The mask's size.
@@ -67,15 +80,14 @@ pub fn analyse(mask: &Mask) -> Option<Subject> {
     // Per-row pixel counts and horizontal sums.
     let mut count = vec![0usize; h];
     let mut sum_x = vec![0usize; h];
-    let mut touches_side = vec![false; h];
+    let (mut touches_left, mut touches_right) = (false, false);
     for y in 0..h {
         for x in 0..w {
             if inside[y * w + x] {
                 count[y] += 1;
                 sum_x[y] += x;
-                if x == 0 || x == w - 1 {
-                    touches_side[y] = true;
-                }
+                touches_left |= x == 0;
+                touches_right |= x == w - 1;
             }
         }
     }
@@ -108,7 +120,8 @@ pub fn analyse(mask: &Mask) -> Option<Subject> {
         head_width: head_width * fx,
         neck: neck.map(|n| n as f32 * fy),
         touches_top: top <= 1,
-        touches_sides: touches_side.iter().any(|&t| t),
+        touches_left,
+        touches_right,
         several_people,
         width: full_w as f32,
         height: full_h as f32,
@@ -307,6 +320,8 @@ pub enum Note {
     MovedDown,
     /// The person was made larger than the target so the photo fills the canvas height.
     Enlarged,
+    /// The head was moved off centre to keep a cut edge of the photo off the canvas.
+    MovedAside,
     /// A cut through the person (a photo edge, or the bottom of the body) lands inside
     /// the canvas.
     EdgeShows,
@@ -324,6 +339,7 @@ impl Note {
             Self::SeveralPeople => "There seems to be more than one person.",
             Self::MovedDown => "Moved down so the body reaches the bottom edge.",
             Self::Enlarged => "Enlarged so the photo's cut edges don't show.",
+            Self::MovedAside => "Moved off centre so the photo's cut edges don't show.",
             Self::EdgeShows => "A cut-off edge of the photo or the person shows on the canvas.",
         }
     }
@@ -383,7 +399,34 @@ fn edge_shows(subject: &Subject, p: Placement, canvas_width: u32, canvas_height:
     let bottom = top + subject.bottom * p.scale;
     (subject.touches_top && top > SLACK)
         || bottom < ch - SLACK
-        || (subject.touches_sides && (left > SLACK || right < cw - SLACK))
+        || (subject.touches_left && left > SLACK)
+        || (subject.touches_right && right < cw - SLACK)
+}
+
+/// Where the photo's left edge goes on the canvas: the head centred, unless a side of the
+/// photo that cuts through the person would show. Then the head moves aside, a little, to
+/// push that edge off the canvas. A photo too narrow to hide both of its cut sides is
+/// split between them, so neither shows much.
+fn place_across(subject: &Subject, scale: f32, cw: f32) -> f32 {
+    let centred = cw / 2.0 - subject.head_centre_x * scale;
+    // The range of positions that keeps each cut side off the canvas.
+    let most = if subject.touches_left {
+        0.0
+    } else {
+        f32::INFINITY
+    };
+    let least = if subject.touches_right {
+        cw - subject.width * scale
+    } else {
+        f32::NEG_INFINITY
+    };
+    let wanted = if least <= most {
+        centred.clamp(least, most)
+    } else {
+        (least + most) / 2.0
+    };
+    let aside = MAX_ASIDE * cw;
+    wanted.clamp(centred - aside, centred + aside)
 }
 
 /// Places the subject on a canvas so the head meets the preset's targets.
@@ -420,13 +463,30 @@ pub fn frame(
     if scaled_by != scale_by {
         notes.push(Note::FellBack);
     }
-    if subject.touches_top && subject.bottom * scale < ch {
-        // Cut at both ends and too short for the canvas: only enlarging hides both edges.
-        scale = ch / subject.bottom;
+    // A photo too short for the canvas at this size: enlarge so it fills the height, up to
+    // a limit. A little short, and the body is moved down instead (below).
+    let target = scale;
+    let fills = if subject.touches_top {
+        // Cut at both ends: only enlarging hides both edges.
+        ch / subject.bottom.max(1.0)
+    } else {
+        let span = (subject.bottom - subject.top).max(1.0);
+        let short = ch - (targets.top_margin * ch + span * target);
+        if short > MAX_DROP * ch {
+            (1.0 - targets.top_margin) * ch / span
+        } else {
+            target
+        }
+    };
+    if fills > target {
+        scale = fills.min(target * MAX_ENLARGE);
         notes.push(Note::Enlarged);
     }
 
-    let offset_x = cw / 2.0 - subject.head_centre_x * scale;
+    let offset_x = place_across(subject, scale, cw);
+    if (offset_x - (cw / 2.0 - subject.head_centre_x * scale)).abs() > 0.5 {
+        notes.push(Note::MovedAside);
+    }
     let mut offset_y = match (subject.touches_top, subject.neck) {
         // The real top is unknown, so put the neck where it would normally be.
         (true, Some(neck)) => (targets.top_margin + targets.head_size) * ch - neck * scale,
@@ -440,7 +500,10 @@ pub fn frame(
     let body_bottom = offset_y + subject.bottom * scale;
     if body_bottom < ch {
         offset_y += ch - body_bottom;
-        notes.push(Note::MovedDown);
+        // Not for a rounding error after enlarging to fill.
+        if ch - body_bottom > 0.5 {
+            notes.push(Note::MovedDown);
+        }
     }
 
     let placement = Placement {
@@ -668,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn body_is_moved_down_rather_than_left_floating() {
+    fn a_tight_crop_is_enlarged_rather_than_left_floating() {
         // A tight crop: the head is large in the photo, so at the target size the
         // photo's bottom edge would sit above the canvas bottom.
         let figure = Figure {
@@ -683,8 +746,138 @@ mod tests {
         let subject = analyse(&draw(800, 700, &[&figure])).unwrap();
         let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
         let p = framing.placement;
-        assert!(framing.notes.contains(&Note::MovedDown));
+        assert!(framing.notes.contains(&Note::Enlarged));
+        assert!(
+            !framing.notes.contains(&Note::MovedDown),
+            "{:?}",
+            framing.notes
+        );
         assert!(p.offset_y + subject.bottom * p.scale >= CANVAS as f32 - 0.5);
+    }
+
+    /// The standard figure's scale at the preset's head size, from a photo tall enough
+    /// that nothing else changes it.
+    fn standard_scale() -> f32 {
+        let subject = analyse(&draw(800, 1000, &[&Figure::standard(400.0)])).unwrap();
+        frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight)
+            .placement
+            .scale
+    }
+
+    /// The standard figure in a photo cut off so that, at the preset's head size, its body
+    /// ends `short` pixels above the canvas bottom.
+    fn short_by(short: f32) -> (Subject, Framing) {
+        let scale = standard_scale();
+        let canvas = CANVAS as f32;
+        let span = (canvas * (1.0 - targets().top_margin) - short) / scale;
+        let height = (150.0 + span).round() as u32;
+        let subject = analyse(&draw(800, height, &[&Figure::standard(400.0)])).unwrap();
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        (subject, framing)
+    }
+
+    fn top_and_bottom(subject: &Subject, p: Placement) -> (f32, f32) {
+        (
+            subject.top * p.scale + p.offset_y,
+            subject.bottom * p.scale + p.offset_y,
+        )
+    }
+
+    #[test]
+    fn a_body_a_little_short_is_moved_down_keeping_the_head_size() {
+        let (subject, framing) = short_by(50.0);
+        let p = framing.placement;
+        assert!(framing.notes.contains(&Note::MovedDown));
+        assert!(!framing.notes.contains(&Note::Enlarged));
+        assert!(close(p.scale, standard_scale(), 0.02 * p.scale));
+        let (_, bottom) = top_and_bottom(&subject, p);
+        assert!(bottom >= CANVAS as f32 - 0.5);
+    }
+
+    #[test]
+    fn a_body_well_short_is_enlarged_to_fill_keeping_the_top_margin() {
+        let (subject, framing) = short_by(300.0);
+        let p = framing.placement;
+        assert!(framing.notes.contains(&Note::Enlarged));
+        assert!(
+            !framing.notes.contains(&Note::MovedDown),
+            "{:?}",
+            framing.notes
+        );
+        assert!(p.scale > standard_scale() * 1.2);
+        let (top, bottom) = top_and_bottom(&subject, p);
+        assert!(
+            close(top, targets().top_margin * CANVAS as f32, 2.0),
+            "top {top}"
+        );
+        assert!(bottom >= CANVAS as f32 - 0.5);
+        assert!(!framing.notes.contains(&Note::EdgeShows));
+    }
+
+    #[test]
+    fn a_very_short_body_is_enlarged_only_so_far_then_moved_down() {
+        // Cut off above the neck, so sized by the head's width, here and in a full photo.
+        let by_width = |height| {
+            let subject = analyse(&draw(800, height, &[&Figure::standard(400.0)])).unwrap();
+            let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadWidth);
+            (subject, framing)
+        };
+        let full = by_width(1000).1.placement.scale;
+        let (subject, framing) = by_width(380);
+        let p = framing.placement;
+        assert!(framing.notes.contains(&Note::Enlarged));
+        assert!(framing.notes.contains(&Note::MovedDown));
+        assert!(
+            close(p.scale, full * MAX_ENLARGE, 0.03 * p.scale),
+            "{}",
+            p.scale / full
+        );
+        let (top, bottom) = top_and_bottom(&subject, p);
+        assert!(top > targets().top_margin * CANVAS as f32 + 10.0);
+        assert!(bottom >= CANVAS as f32 - 0.5);
+    }
+
+    #[test]
+    fn a_cut_side_is_pushed_off_the_canvas_by_moving_the_head_aside() {
+        // Broad shoulders cut by the photo's right edge, which would show with the head
+        // centred: it's about 350px from the head's centre.
+        let figure = Figure {
+            shoulder_width: 800.0,
+            ..Figure::standard(450.0)
+        };
+        let subject = analyse(&draw(796, 1000, &[&figure])).unwrap();
+        assert!(subject.touches_right && !subject.touches_left);
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        let p = framing.placement;
+        let right = p.offset_x + subject.width * p.scale;
+        let head = subject.head_centre_x * p.scale + p.offset_x;
+        let canvas = CANVAS as f32;
+        assert!(right >= canvas - 0.5, "the cut edge shows at {right}");
+        // The photo moves right to push its right edge out, taking the head with it.
+        assert!(head > canvas / 2.0 + 5.0, "the head moved right: {head}");
+        assert!(head <= canvas / 2.0 + MAX_ASIDE * canvas + 0.5);
+        assert!(framing.notes.contains(&Note::MovedAside));
+        assert!(!framing.notes.contains(&Note::EdgeShows));
+    }
+
+    #[test]
+    fn a_photo_too_narrow_for_its_cut_sides_shows_a_little_of_each() {
+        // Shoulders cut on both sides of a narrow photo.
+        let figure = Figure {
+            shoulder_width: 800.0,
+            ..Figure::standard(300.0)
+        };
+        let subject = analyse(&draw(600, 1000, &[&figure])).unwrap();
+        assert!(subject.touches_left && subject.touches_right);
+        let framing = frame(&subject, &targets(), CANVAS, CANVAS, ScaleBy::HeadHeight);
+        let p = framing.placement;
+        let (left, right) = (
+            p.offset_x,
+            CANVAS as f32 - (p.offset_x + subject.width * p.scale),
+        );
+        assert!(left > 0.0 && right > 0.0, "too narrow to hide either");
+        assert!(close(left, right, 2.0), "split evenly: {left} and {right}");
+        assert!(framing.notes.contains(&Note::EdgeShows));
     }
 
     #[test]
