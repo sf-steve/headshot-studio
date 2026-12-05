@@ -21,7 +21,7 @@ mod segment;
 mod share;
 mod touchup;
 
-pub use adjust::Adjust;
+pub use adjust::{Adjust, Cast, EVEN_OUT_LIMIT, even_out_warmth, measure_cast};
 pub use backdrop::Backdrop;
 pub use batch::{MaskCache, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
 pub use color::Color;

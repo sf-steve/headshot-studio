@@ -248,6 +248,8 @@ struct Studio {
     last_batch: Vec<PathBuf>,
     /// The list of photos changed and should be remembered.
     batch_unsaved: bool,
+    /// What "Even out warmth" did last, shown under it.
+    warmth_note: Option<String>,
 
     export: ExportState,
     /// Where the running or last export was written, for its message.
@@ -332,6 +334,7 @@ impl Studio {
             preview_view: None,
             photo_store,
             photo_save_error: None,
+            warmth_note: None,
             last_batch,
             batch_unsaved: false,
             export: ExportState::Idle,
@@ -774,6 +777,72 @@ impl Studio {
             item.thumb_dirty = true;
         }
         self.preview_dirty = true;
+    }
+
+    /// Gives every photo the selected photo's brightness.
+    fn brightness_for_all(&mut self) {
+        let Some(brightness) = self.selected_item().map(|item| item.adjust.brightness) else {
+            return;
+        };
+        for item in &mut self.items {
+            item.adjust.brightness = brightness;
+            item.unsaved = true;
+            item.thumb_dirty = true;
+        }
+        self.preview_dirty = true;
+    }
+
+    /// Sets each photo's warmth to bring it into line with the rest, from the cast
+    /// measured when it was prepared. Photos that couldn't be measured are left alone.
+    fn even_out_warmth(&mut self) {
+        let casts: Vec<_> = self
+            .items
+            .iter()
+            .map(|item| match &item.state {
+                ItemState::Ready(prepared) => prepared.cast,
+                _ => None,
+            })
+            .collect();
+        let measured = casts.iter().flatten().count();
+        if measured < 2 {
+            self.warmth_note = Some(
+                "Nothing to even out: fewer than two photos have white or grey to measure \
+                 by."
+                .to_owned(),
+            );
+            return;
+        }
+        let (mut no_neutral, mut loading) = (Vec::new(), 0);
+        let settings = headshot_core::even_out_warmth(&casts);
+        for (item, setting) in self.items.iter_mut().zip(settings) {
+            let Some(warmth) = setting else {
+                match item.state {
+                    ItemState::Ready(_) => no_neutral.push(file_name(&item.path)),
+                    ItemState::Waiting => loading += 1,
+                    ItemState::Failed(_) => {} // already marked in the list
+                }
+                continue;
+            };
+            if item.adjust.warmth != warmth {
+                item.adjust.warmth = warmth;
+                item.unsaved = true;
+                item.thumb_dirty = true;
+            }
+        }
+        self.preview_dirty = true;
+        let mut note = format!("Evened out warmth across {measured} photos.");
+        if !no_neutral.is_empty() {
+            note.push_str(&format!(
+                " Left alone, with no white or grey to measure by: {}.",
+                no_neutral.join(", ")
+            ));
+        }
+        if loading > 0 {
+            note.push_str(&format!(
+                " {loading} still loading; press again when they're ready."
+            ));
+        }
+        self.warmth_note = Some(note);
     }
 
     /// Changes the selected photo's position adjustment.
@@ -1230,6 +1299,7 @@ impl Studio {
         if self.touching_up.is_none() {
             ui.separator();
             self.edge_section(ui);
+            self.colour_section(ui);
         }
         // Room below the last control, so it never sits on the scrolling area's edge.
         ui.add_space(16.0);
@@ -1710,9 +1780,78 @@ impl Studio {
                 self.edge_for_all();
             }
             if ui.button("Reset edge").clicked() {
-                self.set_adjust(Adjust::default());
+                self.set_adjust(Adjust {
+                    tighten: 0.0,
+                    soften: 0.0,
+                    ..adjust
+                });
             }
         });
+    }
+
+    fn colour_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Colour (this photo)")
+            .default_open(false)
+            .show(ui, |ui| self.colour_controls(ui));
+    }
+
+    fn colour_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.selected_item() else {
+            ui.small("Select a photo to adjust its colour.");
+            return;
+        };
+        ui.small("Changes the person only, never the background.");
+        let mut adjust = item.adjust;
+        let mut changed = false;
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut adjust.brightness, -1.0..=1.0)
+                    .text("Brightness")
+                    .suffix(" stops")
+                    .fixed_decimals(2),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut adjust.warmth, -1.0..=1.0)
+                    .text("Warmth")
+                    .fixed_decimals(2),
+            )
+            .changed();
+        if changed {
+            self.set_adjust(adjust);
+        }
+        let several = self.items.len() > 1;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(several, egui::Button::new("Use this brightness for all"))
+                .on_hover_text("Give every photo this photo's brightness.")
+                .clicked()
+            {
+                self.brightness_for_all();
+            }
+            if ui.button("Reset colour").clicked() {
+                self.set_adjust(Adjust {
+                    brightness: 0.0,
+                    warmth: 0.0,
+                    ..adjust
+                });
+            }
+        });
+        if ui
+            .add_enabled(several, egui::Button::new("Even out warmth"))
+            .on_hover_text(
+                "Measures each photo on the white and grey parts of the person, such as \
+                 shirts, never on skin, and brings their warmth into line. Brightness is \
+                 left to you.",
+            )
+            .clicked()
+        {
+            self.even_out_warmth();
+        }
+        if let Some(note) = &self.warmth_note {
+            ui.small(note);
+        }
     }
 
     fn export_section(&mut self, ui: &mut egui::Ui) {

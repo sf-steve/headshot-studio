@@ -102,6 +102,7 @@ fn paste(
         let window = canvas_edge as f32 * EDGE_WINDOW;
         clean_edges(&mut colour, &alpha, window.round() as u32);
     }
+    finish.adjust.tone(&mut colour);
 
     let left = (p.offset_x + x as f32 * p.scale).round() as i64;
     let top = (p.offset_y + y as f32 * p.scale).round() as i64;
@@ -152,6 +153,7 @@ pub(crate) fn cut_circle(canvas: &mut RgbaImage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Adjust;
     use crate::Color;
 
     const RED: [u8; 3] = [220, 30, 30];
@@ -204,6 +206,41 @@ mod tests {
         // The grey around the square is masked out, so the backdrop shows.
         assert_eq!(out.get_pixel(20, 30).0, [30, 58, 95, 255]);
         assert_eq!(out.get_pixel(140, 110).0, [30, 58, 95, 255]);
+    }
+
+    #[test]
+    fn brightness_and_warmth_change_the_person_and_never_the_background() {
+        let (photo, mask) = photo_and_mask();
+        let draw = |adjust| {
+            let finish = Finish {
+                adjust,
+                ..Finish::plain(false, Quality::Final)
+            };
+            compose(
+                &photo,
+                &mask,
+                &Backdrop::Solid(NAVY),
+                identity(),
+                (200, 200),
+                finish,
+            )
+        };
+        let plain = draw(Adjust::default());
+        let toned = draw(Adjust {
+            brightness: -0.5,
+            warmth: -0.5,
+            ..Adjust::default()
+        });
+        assert_eq!(
+            toned.get_pixel(5, 5),
+            plain.get_pixel(5, 5),
+            "background untouched"
+        );
+        let (before, after) = (plain.get_pixel(100, 80).0, toned.get_pixel(100, 80).0);
+        assert!(
+            after[0] < before[0],
+            "darker and cooler: {before:?} -> {after:?}"
+        );
     }
 
     #[test]

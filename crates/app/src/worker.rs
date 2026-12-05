@@ -7,8 +7,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Adjust, Backdrop, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset,
-    Quality, Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, render, save_image,
+    Adjust, Backdrop, Cast, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo,
+    Preset, Quality, Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, measure_cast,
+    render, save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -91,6 +92,9 @@ pub struct Prepared {
     pub thumb: Reduced,
     /// `None` if no person was found.
     pub subject: Option<Subject>,
+    /// How warm the person looks, for evening out warmth; `None` if there's nothing
+    /// white or grey to tell by.
+    pub cast: Option<Cast>,
 }
 
 /// Starts the worker. It loads the model straight away, then handles requests in order.
@@ -302,10 +306,14 @@ fn prepare(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<Prepared, S
         apply_edits(&mut touched, edits, 1.0);
         analyse(&touched)
     };
+    let preview = Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE);
+    // The preview copy has plenty of pixels to measure on, and is quicker.
+    let cast = measure_cast(&preview.photo, &preview.mask);
     Ok(Prepared {
-        preview: Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE),
+        preview,
         thumb: Reduced::new(&photo, &mask, THUMB_SOURCE_EDGE),
         subject,
+        cast,
     })
 }
 

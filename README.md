@@ -5,6 +5,7 @@ A desktop app for consistent, on-brand headshots. Add a folder of photos and it 
 - Runs entirely on your computer: photos never leave it.
 - Frames every photo alike (the same head size and space above the head), with a quick drag to adjust any one of them.
 - Edge controls that clear the faint fringe around hair, for every photo at once.
+- Brightness and warmth for each person, and "Even out warmth" across a batch, measured on white and grey clothing rather than skin.
 - Touch-up brushes for the odd stray hair or bit of background: erase it, bring back what the cut-out missed, or click a stray piece to remove it.
 - Presets for each look: size, square or circle, background, framing. Share them with colleagues as one file.
 - Exports PNG or JPEG, in several presets and sizes at once. PNGs can be reduced to 256 colours, like TinyPNG, for files about 70% smaller.

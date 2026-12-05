@@ -9,6 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use super::*;
+use headshot_core::{Cast, EVEN_OUT_LIMIT};
 
 const WINDOW: Vec2 = vec2(1280.0, 800.0);
 /// Middle of the preview area (between the 300px controls and the 250px photo list).
@@ -153,6 +154,7 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
         preview: Reduced::new(&photo, &mask, 1280),
         thumb: Reduced::new(&photo, &mask, 320),
         subject: headshot_core::analyse(&mask),
+        cast: None,
     };
     let studio = harness.state_mut();
     studio.items.push(Item {
@@ -504,6 +506,18 @@ fn edge_settings_can_be_given_to_every_photo_and_reset() {
     let tight = Adjust {
         tighten: 0.6,
         soften: 0.3,
+        brightness: 0.2,
+        warmth: 0.0,
+    };
+    // Only the edge is shared or reset here; the brightness stays with its photo.
+    let edge_only = Adjust {
+        brightness: 0.0,
+        ..tight
+    };
+    let colour_only = Adjust {
+        tighten: 0.0,
+        soften: 0.0,
+        ..tight
     };
     harness.state_mut().set_adjust(tight);
     harness.run_steps(3);
@@ -527,9 +541,73 @@ fn edge_settings_can_be_given_to_every_photo_and_reset() {
     scroll_controls_down(&mut harness);
 
     click(&mut harness, "Use for all photos");
-    assert_eq!(adjusts(&harness), [tight, tight]);
+    assert_eq!(adjusts(&harness), [edge_only, tight]);
     click(&mut harness, "Reset edge");
-    assert_eq!(adjusts(&harness), [tight, Adjust::default()]);
+    assert_eq!(adjusts(&harness), [edge_only, colour_only]);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn warmth_is_evened_out_from_the_measured_casts_and_brightness_shared_by_hand() {
+    let dir = temp_dir("colour");
+    let mut harness = studio_without_model(&dir);
+    for _ in 0..3 {
+        add_person(&mut harness);
+    }
+    // As the worker would have measured them: one warm, one cool, and one in colours
+    // with nothing white or grey to go by.
+    let casts = [Some(Cast(0.2)), Some(Cast(-0.2)), None];
+    for (item, cast) in harness.state_mut().items.iter_mut().zip(casts) {
+        let ItemState::Ready(prepared) = &mut item.state else {
+            unreachable!("the made-up people are ready");
+        };
+        prepared.cast = cast;
+    }
+    let adjusts =
+        |h: &Harness<'_, Studio>| h.state().items.iter().map(|i| i.adjust).collect::<Vec<_>>();
+    harness.state_mut().set_adjust(Adjust {
+        tighten: 0.5,
+        brightness: 0.3,
+        ..Adjust::default()
+    });
+    harness.run_steps(3);
+
+    assert!(
+        harness.query_by_label("Even out warmth").is_none(),
+        "folded away"
+    );
+    scroll_controls_down(&mut harness);
+    click(&mut harness, "Colour (this photo)");
+    scroll_controls_down(&mut harness);
+
+    click(&mut harness, "Even out warmth");
+    let after = adjusts(&harness);
+    assert!(after[0].warmth < 0.0, "the warm photo is cooled: {after:?}");
+    assert!(after[1].warmth > 0.0, "the cool photo is warmed: {after:?}");
+    assert_eq!(after[2].warmth, 0.0, "nothing to measure, so left alone");
+    assert!(after.iter().all(|a| a.warmth.abs() <= EVEN_OUT_LIMIT));
+    let note = harness.state().warmth_note.clone().unwrap();
+    assert!(note.contains("made-up-person-2.jpg"), "{note}");
+    harness.get_by_label(note.as_str());
+    // Evening out never touches brightness.
+    assert_eq!(after[2].brightness, 0.3);
+    assert_eq!(after[0].brightness, 0.0);
+
+    click(&mut harness, "Use this brightness for all");
+    assert!(adjusts(&harness).iter().all(|a| a.brightness == 0.3));
+    assert_eq!(adjusts(&harness)[0].warmth, after[0].warmth, "warmth kept");
+
+    click(&mut harness, "Reset colour");
+    let selected = adjusts(&harness)[2];
+    assert_eq!(
+        selected,
+        Adjust {
+            tighten: 0.5,
+            ..Adjust::default()
+        },
+        "the edge is kept"
+    );
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1124,6 +1202,39 @@ fn drive_a_batch_session_end_to_end() {
         |s| s.items.iter().all(|i| !i.thumb_dirty),
     );
     shot(&mut harness, "2-dots-adjusted");
+
+    // Even out warmth across the batch, measured on the white and grey parts of each
+    // person. Every photo is either evened out or named as left alone.
+    scroll_controls_down(&mut harness);
+    click(&mut harness, "Colour (this photo)");
+    scroll_controls_down(&mut harness);
+    click(&mut harness, "Even out warmth");
+    let note = harness.state().warmth_note.clone().unwrap();
+    println!("{note}");
+    for item in &harness.state().items {
+        let cast = match &item.state {
+            ItemState::Ready(prepared) => prepared.cast,
+            _ => None,
+        };
+        println!(
+            "  {}: cast {cast:?}, warmth {:.3}",
+            file_name(&item.path),
+            item.adjust.warmth
+        );
+        assert!(item.adjust.warmth.abs() <= EVEN_OUT_LIMIT);
+    }
+    assert!(
+        note.starts_with("Evened out") || note.starts_with("Nothing"),
+        "{note}"
+    );
+    wait_until(
+        &mut harness,
+        "thumbnails to redraw",
+        Duration::from_secs(10),
+        |s| s.items.iter().all(|i| !i.thumb_dirty),
+    );
+    shot(&mut harness, "2a-warmth-evened");
+    click(&mut harness, "Colour (this photo)");
 
     // Export all: everything after the folder dialog.
     let exported = out.join("exported");

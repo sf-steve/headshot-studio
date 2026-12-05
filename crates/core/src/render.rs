@@ -272,6 +272,8 @@ mod tests {
         let adjust = Adjust {
             tighten: 0.8,
             soften: 0.8,
+            brightness: 0.4,
+            warmth: 0.5,
         };
         let export =
             image::imageops::resize(&draw(adjust, 600), 300, 300, image::imageops::Triangle);

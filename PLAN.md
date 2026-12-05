@@ -428,12 +428,21 @@ Four improvements on the `enhancements-2` branch, one commit each. Mac signing a
     - There's space below the last control: a control flush against the bottom edge of the scrolling area didn't take clicks.
   - The UI test helper scrolls a control into view and waits for it to stop moving before clicking, as a person would.
 
-- [ ] **16. Brightness and warmth, and evening out warmth across a batch.**
+- [x] **16. Brightness and warmth, and evening out warmth across a batch.**
   - Photos from different shoots differ in brightness and warmth, which shows side by side.
   - **Not matched automatically: brightness.** Matching it from faces would make darker-skinned people lighter and lighter-skinned people darker, because skin isn't a neutral reference. Brightness is a manual slider per photo, with "Use for all photos".
   - **Warmth** can be evened out: "Even out warmth" measures each photo on the near-neutral parts of the person (white shirts, grey jackets, the whites of the eyes, teeth), which should look neutral in any shoot. It ignores skin and coloured clothing by leaving out saturated pixels. Each photo's warmth slider is set to bring it towards the batch's middle, within a small limit. A photo without enough neutral pixels is left alone and the summary says so. The sliders show what it did, and "Reset" undoes it.
   - Applied to the person only, never the background, in linear light (the brightness slider is in stops, warmth moves red against blue).
   - Tests: core, brightness lightens and darkens, warmth shifts red against blue, zero changes nothing, the background is untouched; the warmth estimate finds a cast on a made-up photo with a grey shirt and ignores skin-coloured pixels. Checked on the test photos with a contact sheet.
+
+  **Results (2026-12-05):**
+  - Brightness (-1 to 1 stops) and warmth (-1 to 1; at 1, red up and blue down by a quarter of a stop each) are part of `Adjust`. They're applied to the person's colours inside `compose`, after edge cleaning, through one table per channel in linear light. The app has a folded "Colour (this photo)" section: two sliders, "Use this brightness for all", "Reset colour" and "Even out warmth". "Reset edge" and "Reset colour" each leave the other's settings alone.
+  - **Measuring** (`measure_cast`): the person's solid pixels that are near-neutral (spread between channels at most 15% of the brightest), not too dark and not blown out, needing at least 2% of the person. The result is log2 of red over blue in linear light. The worker measures each photo's preview copy when it prepares it.
+  - On the test photos, the counted pixels are teeth, white badges and stripes, hair highlights and a white model shuttle. Skin and the orange suit are never counted.
+  - **Two passes:** a strong cast tints a white shirt past the cut-off, so one pass caught only about 60% of a made-up 0.3 cast. The second pass judges "neutral" with the first estimate taken off, and catches about 85%. More passes caught a little more, but started pulling in blue and orange suits. Under-correcting is the safe side.
+  - **Evening out** (`even_out_warmth`) aims each photo at the batch's median, capped at 0.5 on the slider. Fewer than two measurable photos changes nothing. The note names photos left alone (nothing white or grey) and says if some are still loading.
+  - Checked with warmed and cooled copies of two test photos in a batch: after evening out, each matches its original by eye.
+  - **Limit:** clothing that reflects colour onto the white parts throws the reading. 05.jpg's orange suit reads slightly warm, so that photo is cooled a little (-0.39 on the slider). The slider shows it, and "Reset colour" undoes it.
 
 - [ ] **17. Undo for position and adjustments, and a "Touched up" mark.**
   - Cmd Z and Shift Cmd Z undo and redo position, edge and colour changes for the selected photo when not touching up (touching up keeps its own history). A drag, a slider drag or a burst of scrolling is one step.

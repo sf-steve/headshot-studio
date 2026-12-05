@@ -165,6 +165,8 @@ mod tests {
             adjust: Adjust {
                 tighten: 0.4,
                 soften: 0.2,
+                brightness: -0.3,
+                warmth: 0.25,
             },
             edits: vec![
                 Edit::Erase(Stroke {
