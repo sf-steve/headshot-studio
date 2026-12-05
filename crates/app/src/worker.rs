@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Backdrop, Device, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality,
-    Reduced, Segmenter, Source, Subject, analyse, load, render, save_image,
+    Backdrop, Device, Edit, ExportSettings, Look, Mask, MaskCache, Nudge, Photo, Preset, Quality,
+    Reduced, Segmenter, Source, Subject, analyse, apply_edits, load, render, save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -17,8 +17,12 @@ const PREVIEW_SOURCE_EDGE: u32 = 1280;
 const THUMB_SOURCE_EDGE: u32 = 320;
 
 pub enum Request {
-    /// Load a photo, find the person, and make the small copies the window needs.
-    Prepare(PathBuf),
+    /// Load a photo, find the person, and make the small copies the window needs. The
+    /// person is measured with the photo's touch-ups; the copies are made without them,
+    /// so the window can undo them.
+    Prepare(PathBuf, Vec<Edit>),
+    /// Measure the person again after touching up, for the framing.
+    Measure(PathBuf, Vec<Edit>),
     /// Render photos at full size and save them.
     Export(Box<ExportBatch>),
     /// Load the selected photo and its mask at full size, for a sharp preview. Handled
@@ -37,6 +41,7 @@ pub struct ExportBatch {
 pub struct ExportJob {
     pub photo: PathBuf,
     pub nudge: Nudge,
+    pub edits: Vec<Edit>,
     pub outputs: Vec<ExportOutput>,
 }
 
@@ -70,10 +75,16 @@ pub enum Reply {
         path: PathBuf,
         result: Result<Box<Reduced>, String>,
     },
+    /// The person, measured again after touching up (`None` if nothing is left).
+    Measured {
+        path: PathBuf,
+        result: Result<Option<Subject>, String>,
+    },
 }
 
 /// Only small copies are kept, so a big batch doesn't fill memory. Export reloads the
-/// full-size photo, and its mask comes from the cache.
+/// full-size photo, and its mask comes from the cache. The copies are as the model made
+/// them, without touch-ups.
 pub struct Prepared {
     pub preview: Reduced,
     pub thumb: Reduced,
@@ -134,9 +145,14 @@ pub fn spawn(
                 continue;
             };
             match request {
-                Request::Prepare(path) => {
-                    let result = prepare(&path, &mut masks).map(Box::new);
+                Request::Prepare(path, edits) => {
+                    let result = prepare(&path, &edits, &mut masks).map(Box::new);
                     send(Reply::Prepared { path, result });
+                }
+                Request::Measure(path, edits) => {
+                    let result =
+                        touched_up(&path, &edits, &mut masks).map(|(_, mask)| analyse(&mask));
+                    send(Reply::Measured { path, result });
                 }
                 Request::Export(batch) => {
                     let total = batch.jobs.len();
@@ -275,21 +291,35 @@ fn detail(path: &Path, masks: &mut Masks) -> Result<Reduced, String> {
     })
 }
 
-fn prepare(path: &Path, masks: &mut Masks) -> Result<Prepared, String> {
+fn prepare(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<Prepared, String> {
     let photo = load(path).map_err(|e| e.to_string())?;
     let mask = masks.get(path, &photo)?;
+    let subject = if edits.is_empty() {
+        analyse(&mask)
+    } else {
+        let mut touched = mask.clone();
+        apply_edits(&mut touched, edits, 1.0);
+        analyse(&touched)
+    };
     Ok(Prepared {
         preview: Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE),
         thumb: Reduced::new(&photo, &mask, THUMB_SOURCE_EDGE),
-        subject: analyse(&mask),
+        subject,
     })
+}
+
+/// The photo and its mask at full size, with its touch-ups.
+fn touched_up(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<(Photo, Mask), String> {
+    let photo = load(path).map_err(|e| e.to_string())?;
+    let mut mask = masks.get(path, &photo)?;
+    apply_edits(&mut mask, edits, 1.0);
+    Ok((photo, mask))
 }
 
 /// Draws every file for one photo, loading the photo and its mask only once. Stops at
 /// the first file that can't be written.
 fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec<PathBuf>, String> {
-    let photo = load(&job.photo).map_err(|e| e.to_string())?;
-    let mask = masks.get(&job.photo, &photo)?;
+    let (photo, mask) = touched_up(&job.photo, &job.edits, masks)?;
     let subject = analyse(&mask).ok_or("no person found")?;
     let source = Source {
         photo: &photo,
@@ -322,7 +352,7 @@ mod tests {
 
     fn path_of(request: &Request) -> &Path {
         match request {
-            Request::Prepare(path) | Request::Detail(path) => path,
+            Request::Prepare(path, _) | Request::Measure(path, _) | Request::Detail(path) => path,
             Request::Export(_) => Path::new("export"),
         }
     }
@@ -330,9 +360,9 @@ mod tests {
     #[test]
     fn the_latest_detail_goes_first_and_older_ones_are_dropped() {
         let mut waiting = VecDeque::from([
-            Request::Prepare("a".into()),
+            Request::Prepare("a".into(), Vec::new()),
             Request::Detail("old".into()),
-            Request::Prepare("b".into()),
+            Request::Prepare("b".into(), Vec::new()),
             Request::Detail("new".into()),
         ]);
         let order: Vec<PathBuf> = std::iter::from_fn(|| next_request(&mut waiting))

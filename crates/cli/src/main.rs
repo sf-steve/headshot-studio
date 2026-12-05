@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
     Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Format, Look, Mask, MaskCache, Nudge,
-    Photo, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source, analyse, cutout,
-    default_model_path, load, photos_in, plan_outputs, render, save_image,
+    Photo, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source, TouchUpStore, analyse,
+    apply_edits, cutout, default_model_path, load, photos_in, plan_outputs, render, save_image,
 };
 
 #[derive(Parser)]
@@ -109,6 +109,10 @@ struct Engine {
     /// Folder of saved masks, shared with the app. Defaults to the app's cache folder.
     #[arg(long)]
     mask_cache: Option<PathBuf>,
+
+    /// Folder of touch-ups made in the app. Defaults to the app's own.
+    #[arg(long)]
+    touch_ups: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -297,6 +301,7 @@ fn targets(io: &InputOutput, mut name: impl FnMut(&Path) -> String) -> Result<Ve
 /// Gets masks from the cache, running the model (loaded on first need) for the rest.
 struct Masks {
     cache: Option<MaskCache>,
+    touch_ups: Option<TouchUpStore>,
     model_path: PathBuf,
     segmenter: Option<Segmenter>,
 }
@@ -310,12 +315,28 @@ impl Masks {
                 .clone()
                 .or_else(MaskCache::default_dir)
                 .map(|dir| MaskCache::new(dir, &model_path)),
+            touch_ups: engine
+                .touch_ups
+                .clone()
+                .or_else(TouchUpStore::default_dir)
+                .map(TouchUpStore::new),
             model_path,
             segmenter: None,
         }
     }
 
+    /// The photo and its mask, with any touch-ups made in the app.
     fn load(&mut self, input: &Path) -> Result<(Photo, Mask)> {
+        let (photo, mut mask) = self.load_untouched(input)?;
+        let edits = self.touch_ups.as_ref().map(|store| store.get(input));
+        if let Some(edits) = edits.filter(|edits| !edits.is_empty()) {
+            eprintln!("{}: {} touch-ups applied", input.display(), edits.len());
+            apply_edits(&mut mask, &edits, 1.0);
+        }
+        Ok((photo, mask))
+    }
+
+    fn load_untouched(&mut self, input: &Path) -> Result<(Photo, Mask)> {
         let photo = load(input)?;
         if let Some(mask) = self.cache.as_ref().and_then(|c| c.get(input))
             && mask.dimensions() == photo.dimensions()

@@ -356,7 +356,7 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
     - core: full colour keeps every visible pixel and writes RGB when opaque; hidden pixels take the nearest visible colour; Smallest has at most 256 colours, is smaller, looks the same (average seen error under 3 levels), and keeps clear, solid and soft pixels as they were; a picture with few colours is kept exactly
     - UI: the choice is offered only for PNG and remembered
 
-- [ ] **13. Touch-up brushes.** For stray hair, a bit of background the model kept, or something it cut away by mistake.
+- [x] **13. Touch-up brushes.** For stray hair, a bit of background the model kept, or something it cut away by mistake.
   - **Tools:** a "Touch up" mode for the selected photo, with:
     - an Erase brush and a Restore brush, each with a size and a softness
     - "Remove piece": click a stray island, such as a blob of background or a detached strand, and it goes in one click
@@ -371,6 +371,20 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
     - core: erasing lowers the mask only inside the brush; restoring raises it; a soft brush fades; removing a piece clears that island and nothing else; strokes replay the same at different mask sizes
     - UI: painting changes the preview, undo brings it back, edits survive reloading
     - end to end: touch-ups reach the exported file
+
+  **Results (2026-12-05):**
+  - **As planned, with these details:**
+    - "Touch up" in the left panel replaces the position controls while it's on. Tools: Erase, Restore, Remove piece. Brush size is in points on screen (4 to 200), so it feels the same at any zoom; it's turned into photo pixels when the stroke starts. Softness runs from a hard edge to a fade from the centre.
+    - In touch-up mode, dragging paints instead of moving the photo. Scroll looks around and pinch zooms, at any zoom. While painting, the preview is a draft from the reduced copy; when the stroke ends it's redrawn from the full-size photo.
+    - What the mask leaves out shows as the photo, dimmed and tinted red, over the preset's background (`render_touch_up` in core).
+    - Undo history keeps whole lists of edits, so "Clear touch-ups" can be undone too. The history lasts for the session; the edits themselves are saved after every change.
+    - Remove piece looks up to 12 photo pixels from the click for a piece, clears it with a 2-pixel faint edge, and refuses anything that is more than half the mask ("That's part of the person. Use Erase for it.").
+    - Files: `touchups/<hash>.json` beside `presets.json`. The hash is FNV-1a, written out by hand rather than Rust's standard hasher, which may change between Rust versions and would lose saved work. The mask cache still uses the standard one; losing a cached mask only costs a re-run of the model.
+    - The worker gets the edits with each Prepare, Export and new Measure request; the window applies them to its own copies, so undo needs nothing from the worker. Leaving touch-up mode sends Measure, which re-measures the person for framing.
+    - CLI: applies the app's touch-ups by default; `--touch-ups <dir>` points it at another folder.
+  - **Checked on a real photo:**
+    - In the end-to-end test, erasing across a shoulder showed the tinted band while touching up and the backdrop afterwards. Re-exporting all four photos changed exactly that photo's file.
+    - The CLI, given a touch-up file written by hand with the same hash, applied it ("2 touch-ups applied") with a soft-edged band in the output. A Remove piece click on empty background changed nothing.
 
 ## After the milestones
 

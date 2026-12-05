@@ -17,6 +17,7 @@ mod refine;
 mod render;
 mod segment;
 mod share;
+mod touchup;
 
 pub use backdrop::Backdrop;
 pub use batch::{MaskCache, PHOTO_EXTENSIONS, is_photo, photos_in, slug};
@@ -33,9 +34,10 @@ pub use load::load;
 pub use pngfile::{Indexed, PngSize, encode_png, fill_hidden, reduce_colours};
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
-pub use render::{Look, Rendered, Source, render, scaled_size};
+pub use render::{Look, Rendered, Source, render, render_touch_up, scaled_size};
 pub use segment::{Device, Segmenter, default_model_path};
 pub use share::{ImportSummary, SharedPresets};
+pub use touchup::{Edit, Piece, Stroke, TouchUpStore, apply_edits, remove_piece};
 
 /// A decoded photo, upright, in RGB.
 pub type Photo = image::RgbImage;

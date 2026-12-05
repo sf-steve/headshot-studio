@@ -96,7 +96,7 @@ fn paste(
 }
 
 /// Porter-Duff "over" with straight (non-premultiplied) alpha.
-fn over(top: [u8; 3], top_alpha: f32, under: Rgba<u8>) -> Rgba<u8> {
+pub(crate) fn over(top: [u8; 3], top_alpha: f32, under: Rgba<u8>) -> Rgba<u8> {
     let under_alpha = f32::from(under[3]) / 255.0;
     let out_alpha = top_alpha + under_alpha * (1.0 - top_alpha);
     if out_alpha <= 0.0 {
@@ -117,7 +117,7 @@ fn over(top: [u8; 3], top_alpha: f32, under: Rgba<u8>) -> Rgba<u8> {
 }
 
 /// Makes everything outside the largest centred circle transparent, with a soft edge.
-fn cut_circle(canvas: &mut RgbaImage) {
+pub(crate) fn cut_circle(canvas: &mut RgbaImage) {
     let (w, h) = (canvas.width() as f32, canvas.height() as f32);
     let radius = w.min(h) / 2.0;
     for (x, y, pixel) in canvas.enumerate_pixels_mut() {

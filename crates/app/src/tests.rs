@@ -127,10 +127,21 @@ fn adds_each_photo_once_skips_other_files_and_lists_failures() {
 /// Adds a made-up photo of a person, already prepared, so the preview can be tested
 /// without the model. Its file doesn't exist, so a full-size copy never arrives.
 fn add_person(harness: &mut Harness<'_, Studio>) {
+    let path = PathBuf::from(format!(
+        "made-up-person-{}.jpg",
+        harness.state().items.len()
+    ));
+    add_person_at(harness, path, false);
+}
+
+/// The made-up person: a head at (600, 450) on a 1200 x 1500 photo, with shoulders below.
+/// With `blob`, a stray piece of background the model kept, at (1000, 200).
+fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
     let inside = |x: f32, y: f32| {
         let head = ((x - 600.0) / 200.0).powi(2) + ((y - 450.0) / 260.0).powi(2) <= 1.0;
         let body = y > 700.0 && (x - 600.0).abs() < 110.0 + (y - 700.0) * 1.5;
-        head || body
+        let stray = blob && (x - 1000.0).powi(2) + (y - 200.0).powi(2) <= 40.0f32.powi(2);
+        head || body || stray
     };
     let mask = headshot_core::Mask::from_fn(1200, 1500, |x, y| {
         image::Luma([if inside(x as f32, y as f32) { 255 } else { 0 }])
@@ -145,12 +156,13 @@ fn add_person(harness: &mut Harness<'_, Studio>) {
     };
     let studio = harness.state_mut();
     studio.items.push(Item {
-        path: PathBuf::from(format!("made-up-person-{}.jpg", studio.items.len())),
+        path,
         state: ItemState::Ready(Box::new(prepared)),
         nudge: Nudge::default(),
         notes: Vec::new(),
         thumb: None,
         thumb_dirty: true,
+        touch_ups: touch_up::TouchUps::default(),
     });
     let last = studio.items.len() - 1;
     studio.select(last);
@@ -240,6 +252,169 @@ fn zoomed_in_scrolling_looks_around_and_fitted_it_resizes_the_person() {
     harness.run_steps(3);
     scroll_preview(&mut harness, vec2(0.0, -120.0));
     assert!(harness.state().items[0].nudge.zoom < 1.0);
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where a point on the full-size photo is on screen, in the preview.
+fn on_screen(studio: &Studio, [x, y]: [f32; 2]) -> Pos2 {
+    let rect = studio.preview_rect.expect("a preview");
+    let (placement, canvas) = studio.preview_map.expect("a preview");
+    let canvas_x = x * placement.scale + placement.offset_x;
+    let canvas_y = y * placement.scale + placement.offset_y;
+    rect.min
+        + vec2(
+            canvas_x / canvas.x * rect.width(),
+            canvas_y / canvas.y * rect.height(),
+        )
+}
+
+/// The selected photo's preview mask at a point on the full-size photo.
+fn mask_at(studio: &Studio, [x, y]: [f32; 2]) -> u8 {
+    let item = studio.selected_item().unwrap();
+    let factor = item.prepared().unwrap().preview.factor;
+    let mask = item.preview_mask().unwrap();
+    mask.get_pixel((x * factor) as u32, (y * factor) as u32)[0]
+}
+
+/// Drags across the preview between two points on the full-size photo.
+fn paint(harness: &mut Harness<'_, Studio>, from: [f32; 2], to: [f32; 2]) {
+    let (start, end) = (
+        on_screen(harness.state(), from),
+        on_screen(harness.state(), to),
+    );
+    harness.drag_at(start);
+    harness.step();
+    for i in 1..=10 {
+        harness.hover_at(start.lerp(end, i as f32 / 10.0));
+        harness.step();
+    }
+    assert!(
+        harness
+            .state()
+            .touching_up
+            .as_ref()
+            .unwrap()
+            .stroke
+            .is_some(),
+        "a stroke should be under way"
+    );
+    harness.drop_at(end);
+    harness.run_steps(3);
+}
+
+#[test]
+fn painting_erases_and_restores_and_undo_brings_it_back() {
+    let dir = temp_dir("paint");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    click(&mut harness, "Touch up");
+    assert!(harness.state().touching_up.is_some());
+    // The position controls make way for the brushes.
+    assert!(harness.query_by_label("Reset position").is_none());
+    let untouched = harness.state().items[0].preview_mask().unwrap().clone();
+
+    // Erase across the forehead: gone there, the shoulders untouched.
+    paint(&mut harness, [450.0, 400.0], [750.0, 400.0]);
+    let state = harness.state();
+    assert_eq!(state.items[0].touch_ups.edits.len(), 1);
+    assert_eq!(mask_at(state, [600.0, 400.0]), 0);
+    assert_eq!(mask_at(state, [600.0, 1200.0]), 255);
+    assert!(
+        !state.preview_is_draft,
+        "redrawn in full once the stroke ends"
+    );
+    harness.get_by_label("Undo");
+
+    // Restore brings part of it back.
+    click(&mut harness, "Restore");
+    paint(&mut harness, [600.0, 300.0], [600.0, 500.0]);
+    assert_eq!(harness.state().items[0].touch_ups.edits.len(), 2);
+    assert_eq!(mask_at(harness.state(), [600.0, 400.0]), 255);
+    assert_eq!(mask_at(harness.state(), [480.0, 400.0]), 0);
+
+    // Cmd Z undoes, one stroke at a time; Shift Cmd Z redoes.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run_steps(3);
+    assert_eq!(mask_at(harness.state(), [600.0, 400.0]), 0);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run_steps(3);
+    assert!(harness.state().items[0].touch_ups.edits.is_empty());
+    assert_eq!(*harness.state().items[0].preview_mask().unwrap(), untouched);
+    harness.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    harness.run_steps(3);
+    assert_eq!(harness.state().items[0].touch_ups.edits.len(), 1);
+
+    // Clear removes them all, and Undo brings them back.
+    click(&mut harness, "Clear touch-ups");
+    assert!(harness.state().items[0].touch_ups.edits.is_empty());
+    click(&mut harness, "Undo");
+    assert_eq!(harness.state().items[0].touch_ups.edits.len(), 1);
+
+    click(&mut harness, "Done touching up");
+    assert!(harness.state().touching_up.is_none());
+    harness.get_by_label("1 touch-up on this photo.");
+    harness.get_by_label("Reset position");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn remove_piece_takes_a_stray_blob_but_not_the_person() {
+    let dir = temp_dir("piece");
+    let mut harness = studio_without_model(&dir);
+    add_person_at(&mut harness, PathBuf::from("made-up-blob.jpg"), true);
+    click(&mut harness, "Touch up");
+    click(&mut harness, "Remove piece");
+    let click_on = |harness: &mut Harness<'_, Studio>, point: [f32; 2]| {
+        let at = on_screen(harness.state(), point);
+        harness.drag_at(at);
+        harness.step();
+        harness.drop_at(at);
+        harness.run_steps(3);
+    };
+
+    click_on(&mut harness, [600.0, 450.0]);
+    harness.get_by_label("That's part of the person. Use Erase for it.");
+    assert!(harness.state().items[0].touch_ups.edits.is_empty());
+
+    assert_eq!(mask_at(harness.state(), [1000.0, 200.0]), 255);
+    click_on(&mut harness, [1010.0, 190.0]);
+    assert_eq!(harness.state().items[0].touch_ups.edits.len(), 1);
+    assert_eq!(mask_at(harness.state(), [1000.0, 200.0]), 0);
+    assert_eq!(mask_at(harness.state(), [600.0, 450.0]), 255);
+    assert!(
+        harness
+            .query_by_label_contains("part of the person")
+            .is_none()
+    );
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn touch_ups_are_saved_and_come_back_with_the_photo() {
+    let dir = temp_dir("keep-touch-ups");
+    // A real file, so the photo can be recognised again; the worker can't open it, which
+    // doesn't matter here.
+    let photo = dir.join("person.jpg");
+    std::fs::write(&photo, b"not really a photo").unwrap();
+    let mut harness = studio_without_model(&dir);
+    add_person_at(&mut harness, photo.clone(), false);
+    click(&mut harness, "Touch up");
+    paint(&mut harness, [450.0, 400.0], [750.0, 400.0]);
+    click(&mut harness, "Done touching up");
+    let edits = harness.state().items[0].touch_ups.edits.clone();
+    assert_eq!(edits.len(), 1);
+    drop(harness);
+
+    // Next time the app opens, adding the photo brings its touch-ups with it.
+    let mut harness = studio_without_model(&dir);
+    harness.state_mut().add(vec![photo]);
+    assert_eq!(harness.state().items[0].touch_ups.edits, edits);
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -806,6 +981,55 @@ fn drive_a_batch_session_end_to_end() {
     assert_eq!(files, exportable);
     harness.get_by_label_contains(&format!("Saved {exportable} images"));
     shot(&mut harness, "3-exported");
+
+    // Touch up the selected photo: erase across its left shoulder. The removed part shows
+    // tinted while touching up, and only this photo's file changes.
+    let touched = harness.state().selected.unwrap();
+    click(&mut harness, "Touch up");
+    let rect = harness.state().preview_rect.unwrap();
+    let (start, end) = (
+        rect.lerp_inside(vec2(0.15, 0.8)),
+        rect.lerp_inside(vec2(0.4, 0.8)),
+    );
+    harness.drag_at(start);
+    harness.step();
+    for i in 1..=10 {
+        harness.hover_at(start.lerp(end, i as f32 / 10.0));
+        harness.step();
+    }
+    harness.drop_at(end);
+    harness.run_steps(3);
+    assert_eq!(harness.state().items[touched].touch_ups.edits.len(), 1);
+    shot(&mut harness, "3a-touching-up");
+    click(&mut harness, "Done touching up");
+    harness.run_steps(3);
+    shot(&mut harness, "3a2-touched-up");
+    let again = out.join("exported-touched");
+    let _ = std::fs::remove_dir_all(&again);
+    std::fs::create_dir_all(&again).unwrap();
+    harness.state_mut().export_all_to(&again);
+    wait_until(
+        &mut harness,
+        "the export with touch-ups",
+        Duration::from_secs(10 * count as u64),
+        |s| matches!(s.export, ExportState::Finished { .. }),
+    );
+    let stem = harness.state().items[touched]
+        .path
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut changed = Vec::new();
+    for entry in std::fs::read_dir(&exported).unwrap() {
+        let before = entry.unwrap().path();
+        let after = again.join(before.file_name().unwrap());
+        if std::fs::read(&before).unwrap() != std::fs::read(&after).unwrap() {
+            changed.push(file_name(&before));
+        }
+    }
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].starts_with(&stem), "{changed:?} for {stem}");
 
     // Again as JPEG, with a second preset and an extra size, a folder per preset.
     click(&mut harness, "Export options…");

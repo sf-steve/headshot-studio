@@ -4,6 +4,7 @@ A desktop app for consistent, on-brand headshots. Add a folder of photos and it 
 
 - Runs entirely on your computer: photos never leave it.
 - Frames every photo alike (the same head size and space above the head), with a quick drag to adjust any one of them.
+- Touch-up brushes for the odd stray hair or bit of background: erase it, bring back what the cut-out missed, or click a stray piece to remove it.
 - Presets for each look: size, square or circle, background, framing. Share them with colleagues as one file.
 - Exports PNG or JPEG, in several presets and sizes at once. PNGs can be reduced to 256 colours, like TinyPNG, for files about 70% smaller.
 
@@ -27,7 +28,7 @@ After that it opens normally.
 
 1. **Add photos:** use *Add photos…* or *Add folder…*, or drop them onto the window. Finding the person takes about a second a photo on a recent Mac (a few seconds on Windows).
 2. **Pick a look:** choose a preset. *Edit*, *New* and *Duplicate* change the size, shape, background and framing, and the preview follows as you go.
-3. **Adjust:** photos marked *Check this one* may need a nudge. Drag the preview to move the person, and scroll or pinch to resize.
+3. **Adjust:** photos marked *Check this one* may need a nudge. Drag the preview to move the person, and scroll or pinch to resize. *Touch up* gives brushes to erase or restore parts of the cut-out by hand; zoom in with *100%* or *200%* for fine work. Touch-ups are kept for each photo, and Cmd Z undoes them.
 4. **Export:** *Export all…* saves every photo. *Export options…* chooses PNG or JPEG, extra sizes, more presets and how files are named.
 
 To give colleagues your presets, use *Share presets…*, and send them the file to add with *Import presets…*.

@@ -5,6 +5,7 @@
 // would open behind it. Debug builds keep the console, for error output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod touch_up;
 mod worker;
 
 use std::path::{Path, PathBuf};
@@ -16,11 +17,12 @@ use eframe::egui::{
     vec2,
 };
 use headshot_core::{
-    Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, MaskCache,
-    NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PngSize, Preset, PresetLibrary, Quality,
-    Reduced, SharedPresets, Source, default_model_path, is_photo, photos_in, plan_outputs, render,
-    scaled_size,
+    Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, Mask,
+    MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, Placement, PngSize, Preset,
+    PresetLibrary, Quality, Reduced, SharedPresets, Source, TouchUpStore, default_model_path,
+    is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
+use touch_up::{Brush, TouchUp, TouchUps};
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 
 /// The preview is rendered at the size it's shown, in screen pixels, but no bigger than
@@ -123,6 +125,7 @@ struct Item {
     notes: Vec<Note>,
     thumb: Option<TextureHandle>,
     thumb_dirty: bool,
+    touch_ups: TouchUps,
 }
 
 impl Item {
@@ -213,6 +216,17 @@ struct Studio {
     detail: Option<(PathBuf, Box<Reduced>)>,
     /// The photo whose full-size copy was asked for last.
     detail_requested: Option<PathBuf>,
+    /// The full-size copy's mask with the photo's touch-ups, when it has any.
+    detail_mask: Option<Mask>,
+    /// Where the full-size photo sits on the preview picture, and that picture's size in
+    /// pixels, for finding the photo pixel under the pointer.
+    preview_map: Option<(Placement, Vec2)>,
+
+    /// Touch-up mode, while it's on, and the brush it paints with.
+    touching_up: Option<TouchUp>,
+    brush: Brush,
+    /// Where each photo's touch-ups are saved.
+    touch_ups: Option<TouchUpStore>,
 
     export: ExportState,
     /// Where the running or last export was written, for its message.
@@ -251,6 +265,7 @@ impl Studio {
             Some(Ok(settings)) => (settings, None),
             None => (ExportSettings::default(), None),
         };
+        let touch_ups = touch_up::store_beside(presets_path.as_deref());
         let mut studio = Self {
             worker,
             replies,
@@ -279,6 +294,11 @@ impl Studio {
             preview_edge: 0,
             detail: None,
             detail_requested: None,
+            detail_mask: None,
+            preview_map: None,
+            touching_up: None,
+            brush: Brush::default(),
+            touch_ups,
             export: ExportState::Idle,
             export_folder: None,
             settings,
@@ -603,8 +623,15 @@ impl Studio {
             if self.items.iter().any(|item| item.path == path) {
                 continue;
             }
+            let edits = self
+                .touch_ups
+                .as_ref()
+                .map(|store| store.get(&path))
+                .unwrap_or_default();
             // The worker only stops when the window closes, so this can't fail while we run.
-            let _ = self.worker.send(Request::Prepare(path.clone()));
+            let _ = self
+                .worker
+                .send(Request::Prepare(path.clone(), edits.clone()));
             self.items.push(Item {
                 path,
                 state: ItemState::Waiting,
@@ -612,6 +639,7 @@ impl Studio {
                 notes: Vec::new(),
                 thumb: None,
                 thumb_dirty: false,
+                touch_ups: TouchUps::new(edits),
             });
         }
         if self.selected.is_none() && !self.items.is_empty() {
@@ -620,11 +648,15 @@ impl Studio {
     }
 
     fn select(&mut self, index: usize) {
+        if self.selected != Some(index) {
+            self.finish_touch_up();
+        }
         self.selected = Some(index);
         self.preview_dirty = true;
     }
 
     fn remove_selected(&mut self) {
+        self.finish_touch_up();
         let Some(index) = self.selected else { return };
         self.items.remove(index);
         self.selected = if self.items.is_empty() {
@@ -636,6 +668,7 @@ impl Studio {
     }
 
     fn clear(&mut self) {
+        self.finish_touch_up();
         self.items.clear();
         self.selected = None;
         self.preview_dirty = true;
@@ -671,7 +704,7 @@ impl Studio {
                         Ok(prepared) => ItemState::Ready(prepared),
                         Err(error) => ItemState::Failed(error),
                     };
-                    item.thumb_dirty = true;
+                    item.rebuild_touched_up();
                     if self.selected == Some(index) {
                         self.preview_dirty = true;
                     }
@@ -681,6 +714,17 @@ impl Studio {
                     let selected = self.selected_item().map(|item| &item.path);
                     if let (Ok(copy), Some(true)) = (result, selected.map(|p| *p == path)) {
                         self.detail = Some((path, copy));
+                        self.rebuild_detail_mask();
+                        self.preview_dirty = true;
+                    }
+                }
+                Reply::Measured { path, result } => {
+                    let item = self.items.iter_mut().find(|item| item.path == path);
+                    if let (Some(item), Ok(subject)) = (item, result)
+                        && let ItemState::Ready(prepared) = &mut item.state
+                    {
+                        prepared.subject = subject;
+                        item.thumb_dirty = true;
                         self.preview_dirty = true;
                     }
                 }
@@ -708,21 +752,23 @@ impl Studio {
 
     // ----- drawing pictures -----
 
-    /// Renders a picture of `prepared` at `edge`, with the same framing as export.
+    /// Renders a picture of `copy` with `mask` at `edge`, with the same framing as export.
+    /// With `touching_up`, what the mask leaves out shows as well, tinted.
     fn draw(
         &self,
         prepared: &Prepared,
-        copy: &Reduced,
+        (copy, mask): (&Reduced, &Mask),
         nudge: Nudge,
         edge: u32,
         quality: Quality,
-    ) -> Option<(ColorImage, Vec<Note>)> {
+        touching_up: bool,
+    ) -> Option<(ColorImage, Vec<Note>, Placement)> {
         let subject = prepared.subject.as_ref()?;
         let preset = self.current_preset()?;
         let backdrop = self.active_backdrop()?;
         let source = Source {
             photo: &copy.photo,
-            mask: &copy.mask,
+            mask,
             factor: copy.factor,
             subject,
         };
@@ -731,10 +777,14 @@ impl Studio {
             backdrop: &backdrop,
         };
         let (w, h) = scaled_size(preset, edge);
-        let rendered = render(source, look, nudge, (w, h), quality);
+        let rendered = if touching_up {
+            render_touch_up(source, look, nudge, (w, h), quality)
+        } else {
+            render(source, look, nudge, (w, h), quality)
+        };
         let image =
             ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rendered.image.as_raw());
-        Some((image, rendered.notes))
+        Some((image, rendered.notes, rendered.placement))
     }
 
     /// Redraws the preview: a draft while the photo is moving, otherwise in full.
@@ -755,11 +805,33 @@ impl Studio {
             let prepared = item.prepared()?;
             // The full-size photo once it's here and the photo is still; the reduced copy
             // while it moves, since that has to keep up with the mouse.
-            let copy = match &self.detail {
-                Some((path, detail)) if *path == item.path && quality == Quality::Final => detail,
-                _ => &prepared.preview,
+            let (copy, mask) = match &self.detail {
+                Some((path, detail)) if *path == item.path && quality == Quality::Final => {
+                    (&**detail, self.detail_mask.as_ref().unwrap_or(&detail.mask))
+                }
+                _ => (&prepared.preview, item.preview_mask()?),
             };
-            self.draw(prepared, copy, item.nudge, edge, quality)
+            // A stroke being painted shows straight away, before it's one of the edits.
+            let stroke = self.touching_up.as_ref().and_then(|t| t.stroke.as_ref());
+            let painted;
+            let mask = match stroke {
+                Some(stroke) => {
+                    let mut with_stroke = mask.clone();
+                    stroke.apply(&mut with_stroke, copy.factor);
+                    painted = with_stroke;
+                    &painted
+                }
+                None => mask,
+            };
+            let touching_up = self.touching_up.is_some();
+            self.draw(
+                prepared,
+                (copy, mask),
+                item.nudge,
+                edge,
+                quality,
+                touching_up,
+            )
         });
         // Past 100%, show each pixel as a sharp square rather than smoothing it.
         let options = match self.zoom {
@@ -770,8 +842,10 @@ impl Studio {
             _ => TextureOptions::LINEAR,
         };
         match drawn {
-            Some((image, notes)) => {
+            Some((image, notes, placement)) => {
                 self.notes = notes;
+                let size = vec2(image.width() as f32, image.height() as f32);
+                self.preview_map = Some((placement, size));
                 match &mut self.preview {
                     Some(texture) => texture.set(image, options),
                     None => {
@@ -782,6 +856,7 @@ impl Studio {
             None => {
                 self.notes.clear();
                 self.preview = None;
+                self.preview_map = None;
             }
         }
     }
@@ -794,18 +869,20 @@ impl Studio {
         for &index in dirty.iter().take(THUMBS_PER_FRAME) {
             let item = &self.items[index];
             let drawn = item.prepared().and_then(|prepared| {
+                let mask = item.thumb_mask()?;
                 self.draw(
                     prepared,
-                    &prepared.thumb,
+                    (&prepared.thumb, mask),
                     item.nudge,
                     THUMB_EDGE,
                     Quality::Final,
+                    false,
                 )
             });
             let item = &mut self.items[index];
             item.thumb_dirty = false;
             match drawn {
-                Some((image, notes)) => {
+                Some((image, notes, _)) => {
                     item.notes = notes;
                     match &mut item.thumb {
                         Some(texture) => texture.set(image, TextureOptions::LINEAR),
@@ -899,6 +976,7 @@ impl Studio {
             .map(|(item, outputs)| ExportJob {
                 photo: item.path.clone(),
                 nudge: item.nudge,
+                edits: item.touch_ups.edits.clone(),
                 outputs: outputs
                     .into_iter()
                     .map(|output| ExportOutput {
@@ -1043,7 +1121,11 @@ impl Studio {
         ui.separator();
         self.look_section(ui);
         ui.separator();
-        self.position_section(ui);
+        if self.touching_up.is_none() {
+            self.position_section(ui);
+            ui.separator();
+        }
+        self.touch_up_section(ui);
         ui.separator();
         self.export_section(ui);
     }
@@ -1941,6 +2023,10 @@ impl Studio {
             Color32::WHITE,
         );
 
+        if self.touching_up.is_some() {
+            self.touch_up_on_preview(ui, &response, view);
+            return;
+        }
         let dragging = response.dragged();
         let response = response.on_hover_cursor(if dragging {
             CursorIcon::Grabbing
@@ -1991,6 +2077,7 @@ impl Studio {
             .map(|item| item.path.clone());
         if self.detail.as_ref().map(|(path, _)| path) != selected.as_ref() {
             self.detail = None;
+            self.detail_mask = None;
         }
         if let Some(path) = selected.filter(|path| self.detail_requested.as_ref() != Some(path)) {
             let _ = self.worker.send(Request::Detail(path.clone()));
@@ -2027,6 +2114,20 @@ impl Studio {
 
         if self.items.is_empty() || ctx.memory(|m| m.focused().is_some()) {
             return;
+        }
+        if self.touching_up.is_some() {
+            // Shift Cmd Z first: Cmd Z on its own would match it too.
+            let (redo, undo) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
+                    i.consume_key(Modifiers::COMMAND, Key::Z),
+                )
+            });
+            if redo {
+                self.redo();
+            } else if undo {
+                self.undo();
+            }
         }
         let (up, down) = ctx.input(|i| {
             (
