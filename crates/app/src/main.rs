@@ -5,6 +5,8 @@
 // would open behind it. Debug builds keep the console, for error output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod inspector;
+mod presets_window;
 mod steps;
 mod touch_up;
 mod worker;
@@ -23,6 +25,7 @@ use headshot_core::{
     PhotoStore, Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
     default_model_path, is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
+use inspector::CopyChoice;
 use steps::Steps;
 use touch_up::{Brush, TouchUp, TouchUps, View};
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
@@ -30,10 +33,13 @@ use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 /// The preview is rendered at the size it's shown, in screen pixels, but no bigger than
 /// the preset itself, and never more than this on its long edge.
 const MAX_PREVIEW_EDGE: u32 = 4096;
-/// Sizes offered as tick boxes in the Export section, by long edge in pixels.
+/// Sizes offered as tick boxes in the export options, by long edge in pixels.
 const COMMON_SIZES: [u32; 5] = [2000, 600, 400, 300, 150];
 /// Zoom levels for the - and + buttons, in screen pixels per exported pixel.
 const ZOOM_STEPS: [f32; 10] = [0.1, 0.25, 0.33, 0.5, 0.67, 1.0, 1.5, 2.0, 4.0, 8.0];
+/// Widths of the side panels: all photos on the left, this photo on the right.
+const LEFT_WIDTH: f32 = 270.0;
+const RIGHT_WIDTH: f32 = 290.0;
 /// Long edge of list thumbnails, in pixels (drawn at half that, for sharp Retina display).
 const THUMB_EDGE: u32 = 112;
 /// How long the model stays loaded with nothing to do. Unloading gives its memory back
@@ -146,16 +152,29 @@ impl Item {
         }
     }
 
-    /// How a photo with nothing to check shows in the list.
-    fn ready_status(&self) -> &'static str {
-        let adjusted = self.nudge != Nudge::default() || !self.adjust.is_none();
-        let touched_up = !self.touch_ups.edits.is_empty();
-        match (adjusted, touched_up) {
-            (true, true) => "Adjusted, touched up",
-            (false, true) => "Touched up",
-            (true, false) => "Adjusted",
-            (false, false) => "Ready",
-        }
+    /// How a photo with nothing to check shows in the list: what's been changed on it,
+    /// such as "Moved, edge, touched up", or "Ready".
+    fn ready_status(&self) -> String {
+        let a = self.adjust;
+        let marks: Vec<&str> = [
+            (self.nudge != Nudge::default(), "moved"),
+            (a.tighten != 0.0 || a.soften != 0.0, "edge"),
+            (a.brightness != 0.0 || a.warmth != 0.0, "colour"),
+            (!self.touch_ups.edits.is_empty(), "touched up"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, mark)| changed.then_some(mark))
+        .collect();
+        let status = if marks.is_empty() {
+            "ready".to_owned()
+        } else {
+            marks.join(", ")
+        };
+        // Capitalised: "Moved, edge".
+        let mut chars = status.chars();
+        chars.next().map_or_else(String::new, |first| {
+            first.to_uppercase().chain(chars).collect()
+        })
     }
 
     fn prepared(&self) -> Option<&Prepared> {
@@ -284,8 +303,13 @@ struct Studio {
     sizes_error: Option<String>,
     /// The export options window is showing.
     options_open: bool,
-    /// How tall the Export section was last frame, to leave room for it.
-    export_height: f32,
+    /// The "Manage presets" window is showing.
+    presets_open: bool,
+    /// The "Copy to other photos" window is showing, and what it copies.
+    copy_open: bool,
+    copy_choice: CopyChoice,
+    /// What the last copy did, shown under its button until another photo is selected.
+    copy_note: Option<String>,
 }
 
 impl Studio {
@@ -368,7 +392,10 @@ impl Studio {
             sizes_text: String::new(),
             sizes_error: None,
             options_open: false,
-            export_height: 260.0,
+            presets_open: false,
+            copy_open: false,
+            copy_choice: CopyChoice::default(),
+            copy_note: None,
         };
         studio.reload_presets();
         studio
@@ -611,6 +638,7 @@ impl Studio {
         let Some(library) = &self.library else {
             return;
         };
+        self.presets_open = true;
         self.presets_notice = Some(match library.export_shared(target) {
             Ok(()) => Ok(format!(
                 "Saved {} presets to {}. Colleagues can add them with Import presets.",
@@ -628,6 +656,7 @@ impl Studio {
             return;
         };
         self.pending_import = None;
+        self.presets_open = true;
         match SharedPresets::read(source) {
             Ok(shared) => {
                 let replaced = shared.replaces(library);
@@ -716,6 +745,7 @@ impl Studio {
     fn select(&mut self, index: usize) {
         if self.selected != Some(index) {
             self.finish_touch_up();
+            self.copy_note = None;
         }
         self.selected = Some(index);
         self.preview_dirty = true;
@@ -785,40 +815,6 @@ impl Studio {
             self.preview_dirty = true;
             self.moving = true;
         }
-    }
-
-    /// Gives every photo the selected photo's edge settings.
-    fn edge_for_all(&mut self) {
-        let Some(Adjust {
-            tighten, soften, ..
-        }) = self.selected_item().map(|item| item.adjust)
-        else {
-            return;
-        };
-        self.changed_step();
-        for item in &mut self.items {
-            item.begin_step();
-            item.adjust.tighten = tighten;
-            item.adjust.soften = soften;
-            item.unsaved = true;
-            item.thumb_dirty = true;
-        }
-        self.preview_dirty = true;
-    }
-
-    /// Gives every photo the selected photo's brightness.
-    fn brightness_for_all(&mut self) {
-        let Some(brightness) = self.selected_item().map(|item| item.adjust.brightness) else {
-            return;
-        };
-        self.changed_step();
-        for item in &mut self.items {
-            item.begin_step();
-            item.adjust.brightness = brightness;
-            item.unsaved = true;
-            item.thumb_dirty = true;
-        }
-        self.preview_dirty = true;
     }
 
     /// Sets each photo's warmth to bring it into line with the rest, from the cast
@@ -1107,7 +1103,8 @@ impl Studio {
     // ----- export -----
 
     fn can_export(&self) -> bool {
-        self.active_backdrop().is_some()
+        self.editor.is_none()
+            && self.active_backdrop().is_some()
             && self.current_preset().is_some()
             && self.settings.name_problem().is_none()
             && !matches!(self.export, ExportState::Running { .. })
@@ -1287,60 +1284,10 @@ impl Studio {
 
     // ----- panels -----
 
-    fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.heading("Headshot Studio");
+    /// Across the top: adding photos, and the look every photo gets.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        match &self.model {
-            ModelState::Loading => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading the model…");
-                });
-            }
-            ModelState::Ready(device) => {
-                ui.small(format!(
-                    "Model ready, running on the {}.",
-                    device.describe()
-                ));
-            }
-            ModelState::Resting => {
-                ui.small("Model unloaded to save memory; it reloads when needed.");
-            }
-            ModelState::Failed(error) => {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    format!("Model unavailable: {error}"),
-                );
-            }
-        }
-        ui.separator();
-
-        if self.editor.is_some() {
-            self.editor_section(ui);
-            return;
-        }
-        self.photos_section(ui);
-        ui.separator();
-        self.look_section(ui);
-        ui.separator();
-        if self.touching_up.is_none() {
-            self.position_section(ui);
-            ui.separator();
-        }
-        self.touch_up_section(ui);
-        if self.touching_up.is_none() {
-            ui.separator();
-            self.edge_section(ui);
-            self.colour_section(ui);
-        }
-        // Room below the last control, so it never sits on the scrolling area's edge.
-        ui.add_space(16.0);
-    }
-
-    fn photos_section(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Photos");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Add photos…").clicked()
                 && let Some(paths) = rfd::FileDialog::new()
                     .add_filter("Images", &PHOTO_EXTENSIONS)
@@ -1353,22 +1300,94 @@ impl Studio {
             {
                 self.add(vec![folder]);
             }
-        });
-        ui.small("Or drop photos or folders onto the window.");
-        if self.items.is_empty() && !self.last_batch.is_empty() {
-            let count = self.last_batch.len();
+            ui.separator();
+            self.preset_picker(ui);
             if ui
-                .button(format!("Reopen last photos ({count})"))
-                .on_hover_text("The photos from last time, each as you left it.")
+                .add_enabled(self.library.is_some(), egui::Button::new("Manage presets…"))
+                .on_hover_text("Edit, add, delete and share presets.")
                 .clicked()
             {
-                self.add(self.last_batch.clone());
+                self.presets_open = true;
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut self.transparent, "Transparent background")
+                .changed()
+            {
+                self.look_changed();
+            }
+        });
+        if let Some(error) = &self.presets_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        } else if let Err(error) = &self.backdrop
+            && !self.transparent
+        {
+            ui.colored_label(ui.visuals().error_fg_color, format!("Background: {error}"));
+        }
+        ui.add_space(2.0);
+    }
+
+    /// Along the bottom: the model's state.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        match &self.model {
+            ModelState::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.small("Loading the model…");
+                });
+            }
+            ModelState::Ready(device) => {
+                ui.small(format!(
+                    "Model ready, running on the {}.",
+                    device.describe()
+                ));
+            }
+            ModelState::Resting => {
+                ui.small("Model unloaded to save memory; it reloads when needed.");
+            }
+            ModelState::Failed(error) => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Model unavailable: {error}"))
+                            .small()
+                            .color(ui.visuals().error_fg_color),
+                    )
+                    .wrap(),
+                );
             }
         }
-        if let Some(error) = &self.photo_save_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if !self.items.is_empty() {
+        ui.add_space(2.0);
+    }
+
+    /// The left panel: the photos, and what's done to all of them. Evening out warmth and
+    /// Export stay in view below the list.
+    fn all_photos(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("all photos footer")
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                self.even_out_section(ui);
+                ui.separator();
+                self.export_section(ui);
+                ui.add_space(8.0);
+            });
+
+        ui.add_space(8.0);
+        ui.strong(format!("All photos ({})", self.items.len()));
+        if self.items.is_empty() {
+            ui.small("Add photos or folders with the buttons above, or drop them onto the window.");
+            if !self.last_batch.is_empty() {
+                let count = self.last_batch.len();
+                if ui
+                    .button(format!("Reopen last photos ({count})"))
+                    .on_hover_text("The photos from last time, each as you left it.")
+                    .clicked()
+                {
+                    self.add(self.last_batch.clone());
+                }
+            }
+        } else {
             let waiting = self
                 .items
                 .iter()
@@ -1379,500 +1398,44 @@ impl Studio {
                 .iter()
                 .filter(|i| i.warnings().next().is_some())
                 .count();
-            let mut summary = format!("{} photos", self.items.len());
+            let mut summary = Vec::new();
             if waiting > 0 {
-                summary.push_str(&format!(", {waiting} still being prepared"));
+                summary.push(format!("{waiting} still being prepared"));
             }
             if to_check > 0 {
-                summary.push_str(&format!(", {to_check} to check"));
+                summary.push(format!("{to_check} to check"));
             }
-            ui.label(summary);
+            if !summary.is_empty() {
+                ui.small(summary.join(", "));
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("Remove"))
+                    .add_enabled(self.selected.is_some(), egui::Button::new("Remove").small())
+                    .on_hover_text("Take the selected photo out of the list.")
                     .clicked()
                 {
                     self.remove_selected();
                 }
-                if ui.button("Clear all").clicked() {
+                if ui
+                    .add(egui::Button::new("Clear all").small())
+                    .on_hover_text("Empty the list. Reopen last photos brings them back.")
+                    .clicked()
+                {
                     self.clear();
                 }
             });
         }
-    }
-
-    fn look_section(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Look");
-        let mut selected = self.preset;
-        if let Some(library) = &self.library {
-            let current = library
-                .presets
-                .get(selected)
-                .map_or("(none)", |p| p.name.as_str());
-            egui::ComboBox::from_label("Preset")
-                .selected_text(current)
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    for (i, preset) in library.presets.iter().enumerate() {
-                        ui.selectable_value(&mut selected, i, &preset.name);
-                    }
-                });
-            if let Some(preset) = library.presets.get(selected) {
-                ui.small(format!(
-                    "{} × {}{}",
-                    preset.width,
-                    preset.height,
-                    if preset.circle { ", circle" } else { "" }
-                ));
-            }
-        }
-        if selected != self.preset {
-            self.preset = selected;
-            self.confirm_delete = false;
-            self.load_backdrop();
-        }
-        let has_preset = self.current_preset().is_some();
-        let can_delete = self.library.as_ref().is_some_and(|l| l.presets.len() > 1);
-        if self.confirm_delete {
-            let name = self.current_preset().map_or("", |p| p.name.as_str());
-            ui.label(format!("Delete \"{name}\" for good?"));
-            ui.horizontal(|ui| {
-                if ui.button("Delete it").clicked() {
-                    self.delete_preset();
-                }
-                if ui.button("Keep it").clicked() {
-                    self.confirm_delete = false;
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(has_preset, egui::Button::new("Edit"))
-                    .clicked()
-                {
-                    self.edit_preset();
-                }
-                if ui
-                    .add_enabled(self.library.is_some(), egui::Button::new("New"))
-                    .clicked()
-                {
-                    self.new_preset();
-                }
-                if ui
-                    .add_enabled(has_preset, egui::Button::new("Duplicate"))
-                    .clicked()
-                {
-                    self.duplicate_preset();
-                }
-                if ui
-                    .add_enabled(can_delete, egui::Button::new("Delete"))
-                    .on_disabled_hover_text("The last preset can't be deleted.")
-                    .clicked()
-                {
-                    self.confirm_delete = true;
-                }
-            });
-        }
-        if let Some(error) = &self.presets_error {
+        if let Some(error) = &self.photo_save_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
-        } else if let Err(error) = &self.backdrop
-            && !self.transparent
-        {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Background: {error}"));
         }
-        if ui
-            .checkbox(&mut self.transparent, "Transparent background")
-            .changed()
-        {
-            self.look_changed();
-        }
-        // Used now and then, so folded away to keep the panel short.
-        egui::CollapsingHeader::new("Share and import presets")
-            .default_open(false)
-            .show(ui, |ui| {
-                if ui.small_button("Reload presets").clicked() {
-                    self.reload_presets();
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.library.is_some(),
-                            egui::Button::new("Share presets…").small(),
-                        )
-                        .on_hover_text(
-                            "Save every preset, with its images, in one file for colleagues.",
-                        )
-                        .clicked()
-                        && let Some(target) = rfd::FileDialog::new()
-                            .set_file_name("headshot-presets.zip")
-                            .add_filter("Shared presets", &["zip"])
-                            .save_file()
-                    {
-                        self.share_presets_to(&target);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.library.is_some(),
-                            egui::Button::new("Import presets…").small(),
-                        )
-                        .on_hover_text("Add presets a colleague shared.")
-                        .clicked()
-                        && let Some(source) = rfd::FileDialog::new()
-                            .add_filter("Shared presets", &["zip"])
-                            .pick_file()
-                    {
-                        self.import_presets_from(&source);
-                    }
-                });
-                if let Some(library) = &self.library {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(library.path.display().to_string())
-                                .small()
-                                .weak(),
-                        )
-                        .wrap(),
-                    );
-                }
-            });
-        if let Some((_, replaced)) = &self.pending_import {
-            ui.label(format!(
-                "Importing replaces your {}: {}.",
-                if replaced.len() == 1 {
-                    "preset"
-                } else {
-                    "presets"
-                },
-                replaced.join(", ")
-            ));
-            ui.horizontal(|ui| {
-                if ui.button("Replace them").clicked() {
-                    self.confirm_import();
-                }
-                if ui.button("Don't import").clicked() {
-                    self.pending_import = None;
-                }
-            });
-        }
-        match &self.presets_notice {
-            Some(Ok(news)) => {
-                ui.add(egui::Label::new(news.as_str()).wrap());
-            }
-            Some(Err(problem)) => {
-                ui.colored_label(ui.visuals().error_fg_color, problem);
-            }
-            None => {}
-        }
-    }
-
-    fn editor_section(&mut self, ui: &mut egui::Ui) {
-        let Some(current) = self.current_preset() else {
-            self.editor = None;
-            return;
-        };
-        let mut preset = current.clone();
-        let is_new = self.editor.as_ref().is_some_and(|e| e.original.is_none());
-        ui.strong(if is_new { "New preset" } else { "Edit preset" });
-        ui.small("The preview shows your changes as you make them.");
         ui.add_space(4.0);
-
-        labelled(ui, "Name", |ui| {
-            ui.add(egui::TextEdit::singleline(&mut preset.name).desired_width(180.0))
-        });
-        labelled(ui, "Width", |ui| {
-            ui.add(
-                egui::DragValue::new(&mut preset.width)
-                    .range(64..=8000)
-                    .suffix(" px"),
-            )
-        });
-        labelled(ui, "Height", |ui| {
-            ui.add(
-                egui::DragValue::new(&mut preset.height)
-                    .range(64..=8000)
-                    .suffix(" px"),
-            )
-        });
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut preset.circle, false, "Rectangle");
-            ui.radio_value(&mut preset.circle, true, "Circle");
-        });
-
-        ui.add_space(6.0);
-        ui.strong("Background");
-        let mut pick_image = false;
-        self.background_fields(ui, &mut preset.background, &mut pick_image);
-
-        ui.add_space(6.0);
-        ui.strong("Framing");
-        let percent = |value: f64, _| format!("{:.0}%", value * 100.0);
-        ui.add(
-            egui::Slider::new(&mut preset.framing.top_margin, 0.0..=0.4)
-                .custom_formatter(percent)
-                .text("Space above head"),
-        );
-        ui.add(
-            egui::Slider::new(&mut preset.framing.head_size, 0.15..=0.6)
-                .custom_formatter(percent)
-                .text("Head size"),
-        );
-        ui.small("Both as a share of the picture's height. Head size runs from the top of the head to the neck.");
-
-        if Some(&preset) != self.current_preset() {
-            self.update_preset(preset);
-        }
-        if pick_image
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Images", &PHOTO_EXTENSIONS)
-                .pick_file()
-        {
-            self.set_background_image(&path);
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                self.save_preset();
-            }
-            if ui.button("Cancel").clicked() {
-                self.cancel_preset();
-            }
-        });
-        if let Some(error) = self.editor.as_ref().and_then(|e| e.error.as_ref()) {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        } else if let Err(error) = &self.backdrop {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Background: {error}"));
-        }
+        self.photo_list(ui);
     }
 
-    /// The fields for one background. Choosing "Image" without an image yet asks for one
-    /// (through `pick_image`, as the file dialog has to wait until the fields are drawn).
-    fn background_fields(
-        &mut self,
-        ui: &mut egui::Ui,
-        background: &mut Background,
-        pick_image: &mut bool,
-    ) {
-        #[derive(PartialEq, Clone, Copy)]
-        enum Kind {
-            Colour,
-            Gradient,
-            Image,
-        }
-        let kind = match background {
-            Background::Solid { .. } => Kind::Colour,
-            Background::Gradient { .. } => Kind::Gradient,
-            Background::Pattern { .. } => Kind::Image,
-        };
-        let mut chosen = kind;
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut chosen, Kind::Colour, "Colour");
-            ui.radio_value(&mut chosen, Kind::Gradient, "Gradient");
-            ui.radio_value(&mut chosen, Kind::Image, "Image");
-        });
-        if chosen != kind {
-            if let (Background::Pattern { .. }, Some(editor)) = (&background, &mut self.editor) {
-                editor.last_image = Some(background.clone());
-            }
-            // Carry the colour across, so switching back and forth loses little.
-            let colour = match background {
-                Background::Solid { color } => *color,
-                Background::Gradient { from, .. } => *from,
-                Background::Pattern { .. } => Color([0x33, 0x3a, 0x44]),
-            };
-            match chosen {
-                Kind::Colour => *background = Background::Solid { color: colour },
-                Kind::Gradient => {
-                    *background = Background::Gradient {
-                        from: colour,
-                        to: lighter(colour),
-                        angle: 180.0,
-                    }
-                }
-                Kind::Image => match self.editor.as_ref().and_then(|e| e.last_image.clone()) {
-                    Some(image) => *background = image,
-                    None => *pick_image = true,
-                },
-            }
-        }
-
-        match background {
-            Background::Solid { color } => {
-                colour_field(ui, "Colour", color);
-            }
-            Background::Gradient { from, to, angle } => {
-                colour_field(ui, "From", from);
-                colour_field(ui, "To", to);
-                ui.add(
-                    egui::Slider::new(angle, 0.0..=360.0)
-                        .step_by(5.0)
-                        .text("Angle (degrees)"),
-                );
-                ui.small("180 runs top to bottom, 90 left to right.");
-            }
-            Background::Pattern { image, fit } => {
-                ui.horizontal(|ui| {
-                    ui.label(file_name(image));
-                    if ui.button("Choose another…").clicked() {
-                        *pick_image = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.radio_value(fit, PatternFit::Cover, "Fill the picture");
-                    ui.radio_value(fit, PatternFit::Tile, "Repeat");
-                });
-            }
-        }
-    }
-
-    fn position_section(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Position (this photo)");
-        let Some(item) = self.selected_item() else {
-            ui.small("Select a photo to adjust it.");
-            return;
-        };
-        ui.small(if self.zoom == Zoom::Fit {
-            "Drag the preview to move; scroll or pinch to resize."
-        } else {
-            "Drag the preview to move. Zoomed in, scroll looks around and pinch zooms; \
-             resize with Size."
-        });
-        let mut nudge = item.nudge;
-        let mut changed = false;
-        // Dragging does most of this; the sliders are for exact values.
-        egui::CollapsingHeader::new("Exact position")
-            .default_open(false)
-            .show(ui, |ui| {
-                changed |= ui
-                    .add(egui::Slider::new(&mut nudge.x, -0.5..=0.5).text("Left / right"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut nudge.y, -0.5..=0.5).text("Up / down"))
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut nudge.zoom, 0.5..=2.0)
-                            .logarithmic(true)
-                            .text("Size"),
-                    )
-                    .changed();
-            });
-        if ui.button("Reset position").clicked() {
-            nudge = Nudge::default();
-            changed = true;
-        }
-        if changed {
-            self.set_nudge(nudge);
-        }
-
-        let warnings: Vec<_> = self
-            .notes
-            .iter()
-            .filter(|n| **n != Note::FellBack)
-            .collect();
-        if !warnings.is_empty() {
-            ui.add_space(6.0);
-            ui.colored_label(ui.visuals().warn_fg_color, "Check this one:");
-            for note in warnings {
-                ui.label(format!("• {}", note.message()));
-            }
-        }
-    }
-
-    /// Folded away until it's wanted, so the panel stays short.
-    fn edge_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Edge (this photo)")
-            .default_open(false)
-            .show(ui, |ui| self.edge_controls(ui));
-    }
-
-    fn edge_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(item) = self.selected_item() else {
-            ui.small("Select a photo to adjust its edge.");
-            return;
-        };
-        ui.small("Tighten clears a see-through fringe around hair; soften blurs the edge.");
-        let mut adjust = item.adjust;
-        let mut changed = false;
-        changed |= ui
-            .add(egui::Slider::new(&mut adjust.tighten, 0.0..=1.0).text("Tighten edge"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut adjust.soften, 0.0..=1.0).text("Soften edge"))
-            .changed();
-        if changed {
-            self.set_adjust(adjust);
-        }
-        let several = self.items.len() > 1;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(several, egui::Button::new("Use for all photos"))
-                .on_hover_text("Give every photo this photo's edge settings.")
-                .clicked()
-            {
-                self.edge_for_all();
-            }
-            if ui.button("Reset edge").clicked() {
-                self.set_adjust(Adjust {
-                    tighten: 0.0,
-                    soften: 0.0,
-                    ..adjust
-                });
-            }
-        });
-    }
-
-    fn colour_section(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Colour (this photo)")
-            .default_open(false)
-            .show(ui, |ui| self.colour_controls(ui));
-    }
-
-    fn colour_controls(&mut self, ui: &mut egui::Ui) {
-        let Some(item) = self.selected_item() else {
-            ui.small("Select a photo to adjust its colour.");
-            return;
-        };
-        ui.small("Changes the person only, never the background.");
-        let mut adjust = item.adjust;
-        let mut changed = false;
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut adjust.brightness, -1.0..=1.0)
-                    .text("Brightness")
-                    .suffix(" stops")
-                    .fixed_decimals(2),
-            )
-            .changed();
-        changed |= ui
-            .add(
-                egui::Slider::new(&mut adjust.warmth, -1.0..=1.0)
-                    .text("Warmth")
-                    .fixed_decimals(2),
-            )
-            .changed();
-        if changed {
-            self.set_adjust(adjust);
-        }
-        let several = self.items.len() > 1;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(several, egui::Button::new("Use this brightness for all"))
-                .on_hover_text("Give every photo this photo's brightness.")
-                .clicked()
-            {
-                self.brightness_for_all();
-            }
-            if ui.button("Reset colour").clicked() {
-                self.set_adjust(Adjust {
-                    brightness: 0.0,
-                    warmth: 0.0,
-                    ..adjust
-                });
-            }
-        });
+    /// "Even out warmth", which looks across every photo.
+    fn even_out_section(&mut self, ui: &mut egui::Ui) {
         if ui
-            .add_enabled(several, egui::Button::new("Even out warmth"))
+            .add_enabled(self.items.len() > 1, egui::Button::new("Even out warmth"))
             .on_hover_text(
                 "Measures each photo on the white and grey parts of the person, such as \
                  shirts, never on skin, and brings their warmth into line. Brightness is \
@@ -1890,8 +1453,14 @@ impl Studio {
     fn export_section(&mut self, ui: &mut egui::Ui) {
         ui.strong("Export");
         ui.small(self.export_summary());
-        self.sizes_list(ui);
-        if ui.button("Export options…").clicked() {
+        if let Some(sizes) = self.sizes_line() {
+            ui.small(sizes);
+        }
+        if ui
+            .button("Export options…")
+            .on_hover_text("Sizes, format, more presets and file names.")
+            .clicked()
+        {
             self.options_open = true;
         }
         if let Some(problem) = self.settings.name_problem() {
@@ -1902,28 +1471,15 @@ impl Studio {
         }
 
         let ready = self.items.iter().filter(|i| i.exportable()).count();
-        let selected_ready = self.selected_item().is_some_and(Item::exportable);
-        let can_export = self.can_export();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    can_export && selected_ready,
-                    egui::Button::new("Export this photo…"),
-                )
-                .clicked()
-            {
-                self.export_selected();
-            }
-            if ui
-                .add_enabled(
-                    can_export && ready > 0,
-                    egui::Button::new(format!("Export all ({ready})…")),
-                )
-                .clicked()
-            {
-                self.export_all();
-            }
-        });
+        if ui
+            .add_enabled(
+                self.can_export() && ready > 0,
+                egui::Button::new(format!("Export all ({ready})…")),
+            )
+            .clicked()
+        {
+            self.export_all();
+        }
         match &self.export {
             ExportState::Idle => {}
             ExportState::Running { done, total } => {
@@ -1953,6 +1509,8 @@ impl Studio {
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 self.export_options(ui);
+                // After the other options, which are applied as a whole when they change.
+                self.sizes_list(ui);
                 ui.add_space(6.0);
                 done = ui.button("Done").clicked();
             });
@@ -1990,7 +1548,7 @@ impl Studio {
             .collect();
         offered.sort_unstable_by(|a, b| b.cmp(a));
         offered.dedup();
-        // Side by side, wrapping, so the Export buttons stay in view.
+        // Side by side, wrapping, to keep the window short.
         ui.horizontal_wrapped(|ui| {
             for edge in offered {
                 let mut ticked = extra.contains(&edge);
@@ -2042,6 +1600,19 @@ impl Studio {
             self.settings_dirty = true;
         }
         ui.add_space(2.0);
+    }
+
+    /// The sizes an export writes, such as "Sizes: 1000 x 1000, 300 x 300", for the Export
+    /// section (they're picked in the options window).
+    fn sizes_line(&self) -> Option<String> {
+        let preset = self.current_preset()?;
+        let sizes: Vec<String> = self
+            .settings
+            .sizes(preset)
+            .into_iter()
+            .map(|(width, height)| format!("{width} x {height}"))
+            .collect();
+        Some(format!("Sizes: {}", sizes.join(", ")))
     }
 
     /// One line saying what an export will write, such as "PNG, 2 presets, 3 sizes
@@ -2130,9 +1701,6 @@ impl Studio {
         }
 
         ui.add_space(4.0);
-        ui.small("Sizes are ticked in the Export section, beside the Export buttons.");
-
-        ui.add_space(4.0);
         labelled(ui, "File names", |ui| {
             ui.add(egui::TextEdit::singleline(&mut settings.name_pattern).desired_width(150.0))
         });
@@ -2155,9 +1723,6 @@ impl Studio {
     }
 
     fn photo_list(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.strong(format!("Photos ({})", self.items.len()));
-        ui.add_space(4.0);
         let thumb_size = vec2(THUMB_EDGE as f32 / 2.0, THUMB_EDGE as f32 / 2.0);
         let mut clicked = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2199,7 +1764,7 @@ impl Studio {
                             ItemState::Ready(_) if item.warnings().next().is_some() => {
                                 ("Check this one".into(), Some(ui.visuals().warn_fg_color))
                             }
-                            ItemState::Ready(_) => (item.ready_status().to_owned(), None),
+                            ItemState::Ready(_) => (item.ready_status(), None),
                         };
                         let text = egui::RichText::new(status).small();
                         ui.add(
@@ -2501,35 +2066,20 @@ impl eframe::App for Studio {
             self.add(dropped);
         }
 
-        egui::Panel::left("controls")
+        egui::Panel::top("top bar").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status bar").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("all photos")
             .resizable(false)
-            .exact_size(300.0)
-            .show(ui, |ui| {
-                if self.editor.is_some() {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
-                    return;
-                }
-                // Export is the main action, so it always stays in view: the rest scrolls
-                // in the room left above it (its height is measured each frame).
-                let room = (ui.available_height() - self.export_height).max(120.0);
-                egui::ScrollArea::vertical()
-                    .max_height(room)
-                    .show(ui, |ui| self.controls(ui));
-                let top = ui.cursor().top();
-                ui.separator();
-                self.export_section(ui);
-                let height = ui.cursor().top() - top;
-                if (height - self.export_height).abs() > 0.5 {
-                    self.export_height = height;
-                    ui.ctx().request_repaint();
-                }
-            });
-        egui::Panel::right("photos")
+            .exact_size(LEFT_WIDTH)
+            .show(ui, |ui| self.all_photos(ui));
+        egui::Panel::right("this photo")
             .resizable(false)
-            .exact_size(250.0)
-            .show(ui, |ui| self.photo_list(ui));
+            .exact_size(RIGHT_WIDTH)
+            .show(ui, |ui| self.inspector(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_area(ui));
         self.options_window(&ctx);
+        self.presets_window(&ctx);
+        self.copy_window(&ctx);
 
         // Ticking "Show removed parts", holding Option or checking on another background.
         if self.touch_up_view(&ctx) != self.preview_view {

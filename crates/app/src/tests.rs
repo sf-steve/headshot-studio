@@ -12,8 +12,12 @@ use super::*;
 use headshot_core::{Cast, EVEN_OUT_LIMIT};
 
 const WINDOW: Vec2 = vec2(1280.0, 800.0);
-/// Middle of the preview area (between the 300px controls and the 250px photo list).
-const PREVIEW_CENTRE: Pos2 = pos2(665.0, 400.0);
+/// Middle of the preview area, between the photo list (`LEFT_WIDTH`) and the This photo
+/// panel (`RIGHT_WIDTH`).
+const PREVIEW_CENTRE: Pos2 = pos2(
+    LEFT_WIDTH + (WINDOW.x - LEFT_WIDTH - RIGHT_WIDTH) / 2.0,
+    WINDOW.y / 2.0,
+);
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("headshot-app-{name}-{}", std::process::id()));
@@ -118,8 +122,11 @@ fn adds_each_photo_once_skips_other_files_and_lists_failures() {
         Duration::from_secs(10),
         |s| matches!(s.items[0].state, ItemState::Failed(_)),
     );
-    harness.get_by_label("broken.jpg");
+    // In the list, and named at the top of the This photo panel.
+    harness.get_by_role_and_label(Role::Button, "broken.jpg");
+    harness.get_by_role_and_label(Role::Label, "broken.jpg");
     harness.get_by_label_contains("Failed:");
+    harness.get_by_label("There's nothing to adjust: the photo couldn't be read.");
     harness.get_by_label("This photo couldn't be opened.");
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -531,18 +538,20 @@ fn edge_settings_can_be_given_to_every_photo_and_reset() {
         item.notes.clear();
     }
     harness.run_steps(2);
-    harness.get_by_label("Adjusted");
+    harness.get_by_label("Edge, colour");
     harness.get_by_label("Ready");
 
-    // The edge controls are folded away until opened.
-    assert!(harness.query_by_label("Use for all photos").is_none());
-    // It's at the foot of the panel: scroll down, open it, and scroll to what it holds.
-    scroll_controls_down(&mut harness);
-    click(&mut harness, "Edge (this photo)");
-    scroll_controls_down(&mut harness);
+    // The edge controls are open and in view, without scrolling.
+    let window = Rect::from_min_size(Pos2::ZERO, WINDOW);
+    let slider = harness.get_by_role_and_label(Role::Slider, "Tighten edge");
+    assert!(window.contains_rect(slider.rect()), "{:?}", slider.rect());
 
-    click(&mut harness, "Use for all photos");
+    // Copy only the edge to the other photo.
+    click(&mut harness, "Copy to other photos…");
+    click(&mut harness, "Brightness (+0.20 stops)");
+    click(&mut harness, "Copy to 1 photo");
     assert_eq!(adjusts(&harness), [edge_only, tight]);
+    harness.get_by_label("Copied edge to 1 photo.");
     click(&mut harness, "Reset edge");
     assert_eq!(adjusts(&harness), [edge_only, colour_only]);
     drop(harness);
@@ -574,14 +583,9 @@ fn warmth_is_evened_out_from_the_measured_casts_and_brightness_shared_by_hand() 
     });
     harness.run_steps(3);
 
-    assert!(
-        harness.query_by_label("Even out warmth").is_none(),
-        "folded away"
-    );
-    scroll_controls_down(&mut harness);
-    click(&mut harness, "Colour (this photo)");
-    scroll_controls_down(&mut harness);
-
+    // Evening out works across every photo, so it's under the list of all of them.
+    let button = harness.get_by_label("Even out warmth").rect();
+    assert!(button.right() < LEFT_WIDTH, "{button:?}");
     click(&mut harness, "Even out warmth");
     let after = adjusts(&harness);
     assert!(after[0].warmth < 0.0, "the warm photo is cooled: {after:?}");
@@ -595,9 +599,13 @@ fn warmth_is_evened_out_from_the_measured_casts_and_brightness_shared_by_hand() 
     assert_eq!(after[2].brightness, 0.3);
     assert_eq!(after[0].brightness, 0.0);
 
-    click(&mut harness, "Use this brightness for all");
+    // Copy just the brightness to the others.
+    click(&mut harness, "Copy to other photos…");
+    click(&mut harness, "Edge (tighten 0.50, soften 0.00)");
+    click(&mut harness, "Copy to 2 photos");
     assert!(adjusts(&harness).iter().all(|a| a.brightness == 0.3));
     assert_eq!(adjusts(&harness)[0].warmth, after[0].warmth, "warmth kept");
+    assert_eq!(adjusts(&harness)[0].tighten, 0.0, "the edge wasn't ticked");
 
     click(&mut harness, "Reset colour");
     let selected = adjusts(&harness)[2];
@@ -665,9 +673,6 @@ fn a_drag_a_slider_and_a_burst_of_scrolling_each_undo_in_one_step() {
     assert!(scrolled.0.zoom > dragged.0.zoom + 0.05, "{scrolled:?}");
 
     // A slider dragged along.
-    scroll_controls_down(&mut harness);
-    click(&mut harness, "Edge (this photo)");
-    scroll_controls_down(&mut harness);
     let slider = harness
         .get_by_role_and_label(Role::Slider, "Tighten edge")
         .rect();
@@ -705,6 +710,12 @@ fn a_drag_a_slider_and_a_burst_of_scrolling_each_undo_in_one_step() {
     assert_eq!(placing(&harness).0, Nudge::default());
     undo(&mut harness);
     assert_eq!(placing(&harness), scrolled);
+
+    // The Undo and Redo buttons at the top of the panel do the same.
+    click(&mut harness, "Undo");
+    assert_eq!(placing(&harness), dragged);
+    click(&mut harness, "Redo");
+    assert_eq!(placing(&harness), scrolled);
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -713,7 +724,7 @@ fn a_drag_a_slider_and_a_burst_of_scrolling_each_undo_in_one_step() {
 fn the_list_says_which_photos_are_adjusted_and_touched_up() {
     let dir = temp_dir("list-marks");
     let mut harness = studio_without_model(&dir);
-    for _ in 0..4 {
+    for _ in 0..5 {
         add_person(&mut harness);
     }
     {
@@ -723,15 +734,98 @@ fn the_list_says_which_photos_are_adjusted_and_touched_up() {
         items[2].touch_ups.edits.push(piece.clone());
         items[3].adjust.warmth = 0.2;
         items[3].touch_ups.edits.push(piece);
+        items[4].nudge.zoom = 1.2;
+        items[4].adjust.soften = 0.3;
         for item in items.iter_mut() {
             item.thumb_dirty = false;
             item.notes.clear(); // nothing to check, so the marks show
         }
     }
     harness.run_steps(2);
-    for label in ["Ready", "Adjusted", "Touched up", "Adjusted, touched up"] {
+    for label in [
+        "Ready",
+        "Moved",
+        "Touched up",
+        "Colour, touched up",
+        "Moved, edge",
+    ] {
         harness.get_by_label(label);
     }
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn copy_to_other_photos_copies_whats_ticked_and_can_skip_photos_with_their_own() {
+    let dir = temp_dir("copy");
+    let mut harness = studio_without_model(&dir);
+    for _ in 0..3 {
+        add_person(&mut harness);
+    }
+    let own = Adjust {
+        soften: 0.4,
+        warmth: -0.2,
+        ..Adjust::default()
+    };
+    let from = Adjust {
+        tighten: 0.7,
+        soften: 0.1,
+        brightness: 0.25,
+        warmth: 0.3,
+    };
+    {
+        let items = &mut harness.state_mut().items;
+        items[1].adjust = own; // its own edge and warmth
+        items[2].adjust = from; // the selected photo
+        items[0].nudge.x = 0.1; // a position, which never travels
+    }
+    harness.run_steps(2);
+    let adjusts =
+        |h: &Harness<'_, Studio>| h.state().items.iter().map(|i| i.adjust).collect::<Vec<_>>();
+
+    // Everything, skipping settings a photo already has.
+    harness.state_mut().copy_choice = inspector::CopyChoice {
+        edge: true,
+        brightness: true,
+        warmth: true,
+        skip_set: true,
+    };
+    click(&mut harness, "Copy to other photos…");
+    click(&mut harness, "Copy to 2 photos");
+    let after = adjusts(&harness);
+    assert_eq!(after[0], from, "nothing of its own, so it takes everything");
+    assert_eq!(
+        after[1],
+        Adjust {
+            brightness: from.brightness,
+            ..own
+        },
+        "keeps its own edge and warmth, takes the brightness"
+    );
+    assert_eq!(harness.state().items[0].nudge.x, 0.1, "position stays");
+    harness.get_by_label("Copied edge, brightness and warmth to 2 photos.");
+
+    // Again: nothing left to change, so the button is greyed out.
+    click(&mut harness, "Copy to other photos…");
+    harness.get_by_label("Nothing would change.");
+    harness.get_by_label("Copy");
+    assert_eq!(harness.state().copy_targets(harness.state().copy_choice), 0);
+    // Without skipping, the second photo would be changed too.
+    click(&mut harness, "Skip photos that have their own");
+    click(&mut harness, "Copy to 1 photo");
+    assert_eq!(adjusts(&harness)[1], from);
+
+    // Each photo changed is one undo step of its own.
+    harness.state_mut().select(1);
+    harness.run_steps(2);
+    undo(&mut harness);
+    assert_eq!(
+        adjusts(&harness)[1],
+        Adjust {
+            brightness: from.brightness,
+            ..own
+        }
+    );
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -760,23 +854,10 @@ fn touch_ups_are_saved_and_come_back_with_the_photo() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Scrolls the left panel down with the mouse wheel, as far as it goes.
-fn scroll_controls_down(harness: &mut Harness<'_, Studio>) {
-    harness.hover_at(pos2(150.0, 300.0));
-    harness.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, -1000.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.run_steps(20);
-}
-
 /// Clicks the button (or radio button) with this text, then lets the UI settle.
 fn click(harness: &mut Harness<'_, Studio>, text: &str) {
     // Scrolled into view first, as a person would: a click lands where the control is on
-    // screen, and the left panel scrolls.
+    // screen, and the panels scroll.
     // Scrolling is animated, so wait until the control has stopped moving.
     harness.get_by_label(text).scroll_to_me();
     let mut at = harness.get_by_label(text).rect();
@@ -820,11 +901,13 @@ fn editing_a_preset_shows_at_once_and_cancel_puts_it_back() {
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
 
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Edit");
     assert!(harness.state().editor.is_some());
     harness.get_by_label("Edit preset");
-    // Photos and export are hidden while editing.
-    assert!(harness.query_by_label("Add photos…").is_none());
+    // Until it's saved or cancelled: the window stays open, and nothing exports.
+    assert!(harness.query_by_label("Close").is_none());
+    assert!(!harness.state().can_export());
 
     click(&mut harness, "Circle");
     click(&mut harness, "Gradient");
@@ -843,6 +926,8 @@ fn editing_a_preset_shows_at_once_and_cancel_puts_it_back() {
 
     click(&mut harness, "Cancel");
     assert!(harness.state().editor.is_none());
+    click(&mut harness, "Close");
+    assert!(!harness.state().presets_open);
     let preset = harness.state().current_preset().unwrap();
     assert!(!preset.circle);
     assert!(matches!(preset.background, Background::Solid { .. }));
@@ -857,6 +942,7 @@ fn saved_changes_reach_the_presets_file() {
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
 
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Edit");
     retype(&mut harness, "Name", "  Brand blue ");
     click(&mut harness, "Circle");
@@ -880,6 +966,7 @@ fn new_and_duplicated_presets_need_their_own_name_and_cancel_removes_them() {
     harness.run_steps(2);
     let before = preset_names(&harness);
 
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "New");
     harness.get_by_label("New preset");
     assert_eq!(preset_names(&harness).len(), before.len() + 1);
@@ -922,6 +1009,7 @@ fn delete_asks_first_and_keeps_the_last_preset() {
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
 
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Delete");
     click(&mut harness, "Keep it");
     assert_eq!(preset_names(&harness).len(), 4);
@@ -950,6 +1038,7 @@ fn an_image_background_is_copied_beside_the_presets_and_drawn() {
 
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Edit");
     harness
         .state_mut()
@@ -1006,13 +1095,15 @@ fn export_options_are_remembered_between_runs() {
     click(&mut harness, "Sunrise");
     click(&mut harness, "A folder for each preset");
     retype(&mut harness, "File names", "{photo} {preset} {size}");
-    click(&mut harness, "Done");
-    assert!(!harness.state().options_open);
-    // Sizes are tick boxes beside the Export buttons, showing their width and height.
+    // Sizes are tick boxes in the same window, showing their width and height.
     harness.get_by_label("1000 x 1000 (the preset's size)");
     click(&mut harness, "2000 x 2000");
     click(&mut harness, "400 x 400");
+    click(&mut harness, "Done");
+    assert!(!harness.state().options_open);
+    // The Export section says what will be written.
     harness.get_by_label("JPEG at quality 90, 2 presets, 3 sizes, a folder per preset");
+    harness.get_by_label("Sizes: 1000 x 1000, 2000 x 2000, 400 x 400");
     let chosen = harness.state().settings.clone();
     assert_eq!(chosen.format, Format::Jpeg);
     assert_eq!(chosen.extra_sizes, [2000, 400]);
@@ -1057,6 +1148,7 @@ fn other_sizes_are_checked_before_they_are_added() {
     let dir = temp_dir("other-sizes");
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
+    click(&mut harness, "Export options…");
 
     // Not a number, or too small: refused with the reason, and nothing added.
     retype(&mut harness, "Other size", "big");
@@ -1130,6 +1222,7 @@ fn presets_shared_by_one_person_can_be_imported_by_another() {
     image::RgbImage::from_pixel(8, 8, image::Rgb([20, 160, 90]))
         .save(&wall)
         .unwrap();
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Edit");
     retype(&mut harness, "Colour", "#cc2222");
     click(&mut harness, "Save");
@@ -1329,9 +1422,6 @@ fn drive_a_batch_session_end_to_end() {
 
     // Even out warmth across the batch, measured on the white and grey parts of each
     // person. Every photo is either evened out or named as left alone.
-    scroll_controls_down(&mut harness);
-    click(&mut harness, "Colour (this photo)");
-    scroll_controls_down(&mut harness);
     click(&mut harness, "Even out warmth");
     let note = harness.state().warmth_note.clone().unwrap();
     println!("{note}");
@@ -1358,7 +1448,10 @@ fn drive_a_batch_session_end_to_end() {
         |s| s.items.iter().all(|i| !i.thumb_dirty),
     );
     shot(&mut harness, "2a-warmth-evened");
-    click(&mut harness, "Colour (this photo)");
+    click(&mut harness, "Copy to other photos…");
+    shot(&mut harness, "2b-copy-to-other-photos");
+    click(&mut harness, "Cancel");
+    assert!(!harness.state().copy_open);
 
     // Export all: everything after the folder dialog.
     let exported = out.join("exported");
@@ -1444,9 +1537,9 @@ fn drive_a_batch_session_end_to_end() {
     click(&mut harness, "JPEG");
     click(&mut harness, "Navy circle");
     click(&mut harness, "A folder for each preset");
+    click(&mut harness, "300 x 300");
     shot(&mut harness, "3b-export-options");
     click(&mut harness, "Done");
-    click(&mut harness, "300 x 300");
     // Two presets, two sizes each, for every photo.
     harness.get_by_label_contains(&format!("({} files)", exportable * 4));
     shot(&mut harness, "3b2-sizes-ticked");
@@ -1476,12 +1569,17 @@ fn drive_a_batch_session_end_to_end() {
     assert_eq!(image::image_dimensions(small[0]).unwrap(), (300, 300));
 
     // Edit the preset: the preview follows at once. Then put it back.
+    click(&mut harness, "Manage presets…");
     click(&mut harness, "Edit");
     click(&mut harness, "Gradient");
     click(&mut harness, "Circle");
     harness.run_steps(4);
     assert!(!harness.state().preview_dirty);
     shot(&mut harness, "4-editing");
+    assert!(
+        harness.query_by_label("Close").is_none(),
+        "Save or Cancel first"
+    );
 
     // An image background, scaled to fill the picture: wide stripes, so the cover crop
     // shows.
@@ -1510,6 +1608,28 @@ fn drive_a_batch_session_end_to_end() {
     shot(&mut harness, "6-import-asks-first");
     click(&mut harness, "Replace them");
     harness.get_by_label_contains("Imported 4 presets (0 new, 4 replaced)");
+    click(&mut harness, "Close");
+
+    // The smallest window the app allows: the buttons that act stay in view, and the
+    // photo's sections scroll.
+    harness.set_size(vec2(900.0, 560.0));
+    harness.run_steps(6);
+    shot(&mut harness, "6b-smallest-window");
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 560.0));
+    for label in [
+        "Copy to other photos…",
+        "Export this photo…",
+        "Even out warmth",
+    ] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(window.contains_rect(rect), "{label} at {rect:?}");
+    }
+    let rect = harness.get_by_label_contains("Export all (").rect();
+    assert!(window.contains_rect(rect), "Export all at {rect:?}");
+    click(&mut harness, "Reset colour");
+    shot(&mut harness, "6c-smallest-window-scrolled");
+    harness.set_size(WINDOW);
+    harness.run_steps(6);
 
     // With nothing left to do, the model is unloaded to give its memory back.
     wait_until(

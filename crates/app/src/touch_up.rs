@@ -411,9 +411,10 @@ impl Studio {
         }
     }
 
-    /// The controls for touching up, in the left panel.
+    /// The controls for touching up, in the This photo panel.
     pub(crate) fn touch_up_section(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Touch up (this photo)");
+        ui.add_space(10.0);
+        ui.strong("Touch-ups");
         let Some(item) = self
             .selected_item()
             .filter(|item| item.prepared().is_some())

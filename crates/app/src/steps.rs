@@ -51,6 +51,15 @@ impl Item {
         }
     }
 
+    /// Whether Undo has anything to take back, including a step still under way.
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.steps.past.is_empty() || self.steps.before.is_some_and(|b| b != self.placing())
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.steps.future.is_empty()
+    }
+
     fn put_placing(&mut self, (nudge, adjust): Placing) {
         self.nudge = nudge;
         self.adjust = adjust;

@@ -454,6 +454,30 @@ Four improvements on the `enhancements-2` branch, one commit each. Mac signing a
   - A new change after undoing clears what could be redone, as in other apps. Cmd Z works straight after dragging a slider.
   - The list shows "Touched up", or "Adjusted, touched up". "Check this one" still comes first, so a photo with framing notes doesn't show the mark; the left panel still says how many touch-ups it has.
 
+### Round four (asked for on 2026-12-05)
+
+On the `ui-two-scopes` branch.
+
+- [x] **18. One side for all photos, the other for this photo.**
+  - The left panel had grown cluttered and mixed the two scopes: Photos and Look (all photos), then Position, Touch up, Edge and Colour (this photo), then Export (all photos). "Use this brightness for all" sat inside "Colour (this photo)". Edge and Colour were folded away at the foot of the scrolling part, under the pinned Export, so on a small window you'd never see them.
+  - **Each scope gets its own side:**
+    - **Top bar:** Add photos, Add folder, the preset, Transparent background and "Manage presets…". The look applies to every photo.
+    - **Left, "All photos":** the list with its count and what to check, Remove and Clear all. Pinned below the list: "Even out warmth" and Export (sizes, options, "Export all").
+    - **Right, "This photo":** the file name, Undo and Redo, any framing notes, then Position, Edge, Touch up and Colour, all open. Touch up replaces the sections while it's on. Pinned at the foot: "Copy to other photos…" and "Export this photo…".
+    - **Status bar:** the model's state.
+  - **"Manage presets…"** opens a window with the list of presets, Edit, New, Duplicate, Delete, and sharing (Share, Import, Reload). Editing happens there, with the preview following behind it, instead of taking over the left panel.
+  - **"Copy to other photos…"** replaces "Use for all photos" and "Use this brightness for all". It asks what to copy (edge, brightness, warmth) and can skip photos that already have their own value for a setting. Position and touch-ups always stay with their photo. Each photo changed is one undo step, as before.
+  - The list says what's been changed on each photo: "Moved", "Edge", "Colour", "Touched up".
+  - Tests: UI, the existing tests follow the controls to their new places; Copy to copies only what's ticked and skips photos as asked; the list marks; the end-to-end screenshots at 1280 x 800 and at the 900 x 560 minimum window.
+
+  **Results (2026-12-05):**
+  - The This photo panel is `inspector.rs` and the presets window `presets_window.rs`, both `impl Studio` blocks like `touch_up.rs`. The pinned footers are panels inside the side panels, so the old measuring of Export's height each frame is gone.
+  - Each section's Reset sits on the right of its title and is greyed out when there's nothing to reset. The section titles are "Position", "Edge", "Touch-ups" and "Colour"; "Exact position" stays folded, as dragging does most of it.
+  - **Changed along the way:** the first screenshot at 900 x 560 showed the photo list squeezed to one and a half rows, because the size tick boxes made the pinned Export block tall. The tick boxes moved into the Export options window, and the Export section shows the sizes on one line ("Sizes: 1000 x 1000, 300 x 300"), so they're still visible (milestone 11) without the height. At 900 x 560 all four test photos now show.
+  - Exports are greyed out while a preset is being edited, and the presets window can't be closed until Save or Cancel, as before when the editor took over the panel.
+  - "Even out warmth" is greyed out with a single photo. Copy to says "Copy to N photos", or "Nothing would change" when every other photo already matches.
+  - A scrolling area inside the presets window swallowed clicks on Save and Cancel in the UI tests, so the window isn't scrolled; the editor fits from the top of a 560-point window.
+
 ## After the milestones
 
 ### GPU inference (2026-12-04)
