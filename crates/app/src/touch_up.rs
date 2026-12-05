@@ -3,12 +3,8 @@
 //! `Edit`), and saved as they're made. This is another `impl Studio` block, kept apart
 //! from main.rs so the painting code is in one place.
 
-use std::path::Path;
-
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Response, Vec2};
-use headshot_core::{
-    Color, Edit, Mask, Piece, Reduced, Stroke, TouchUpStore, apply_edits, remove_piece,
-};
+use headshot_core::{Color, Edit, Mask, Piece, Reduced, Stroke, apply_edits, remove_piece};
 
 use crate::worker::Request;
 use crate::{Item, ItemState, Studio, Zoom};
@@ -115,14 +111,6 @@ impl TouchUps {
             ..Self::default()
         }
     }
-}
-
-/// Where touch-ups are kept: a `touchups` folder beside the presets file. The CLI looks in
-/// the same place.
-pub fn store_beside(presets: Option<&Path>) -> Option<TouchUpStore> {
-    presets?
-        .parent()
-        .map(|dir| TouchUpStore::new(dir.join("touchups")))
 }
 
 /// `copy`'s mask with `edits` applied.
@@ -235,20 +223,14 @@ impl Studio {
         self.edits_changed(index);
     }
 
-    /// Saves the photo's edits and redraws it.
+    /// Marks the photo's edits to be saved, and redraws it.
     fn edits_changed(&mut self, index: usize) {
         let item = &mut self.items[index];
         item.thumb_dirty = true;
+        item.unsaved = true;
         self.preview_dirty = true;
-        let saved = match &self.touch_ups {
-            Some(store) => store.put(&item.path, &item.touch_ups.edits),
-            None => Ok(()),
-        };
         if let Some(touch_up) = &mut self.touching_up {
             touch_up.changed = true;
-            touch_up.message = saved
-                .err()
-                .map(|error| format!("The touch-ups couldn't be saved: {error}"));
         }
     }
 

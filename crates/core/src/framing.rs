@@ -262,7 +262,8 @@ pub struct Placement {
 }
 
 /// The user's adjustment on top of automatic framing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Nudge {
     /// Shift as a fraction of the canvas width (positive moves right).
     pub x: f32,

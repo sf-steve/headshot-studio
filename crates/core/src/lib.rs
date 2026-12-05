@@ -10,6 +10,7 @@ mod error;
 mod export;
 mod framing;
 mod load;
+mod photo;
 mod pngfile;
 mod preset;
 mod reduced;
@@ -31,13 +32,14 @@ pub use export::{
 };
 pub use framing::{Framing, Note, Nudge, Placement, ScaleBy, Subject, analyse, frame};
 pub use load::load;
+pub use photo::{PhotoSettings, PhotoStore};
 pub use pngfile::{Indexed, PngSize, encode_png, fill_hidden, reduce_colours};
 pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
 pub use render::{Look, Rendered, Source, render, render_touch_up, scaled_size};
 pub use segment::{Device, Segmenter, default_model_path};
 pub use share::{ImportSummary, SharedPresets};
-pub use touchup::{Edit, Piece, Stroke, TouchUpStore, apply_edits, remove_piece};
+pub use touchup::{Edit, Piece, Stroke, apply_edits, remove_piece};
 
 /// A decoded photo, upright, in RGB.
 pub type Photo = image::RgbImage;

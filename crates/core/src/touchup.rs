@@ -6,13 +6,10 @@
 //! with, and undo is just replaying a shorter list.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::preset::{config_dir, write_safely};
-use crate::{Error, Mask, Result};
+use crate::Mask;
 
 /// One touch-up, in the photo's own pixel coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -252,96 +249,6 @@ fn neighbours(x: u32, y: u32, width: u32, height: u32) -> impl Iterator<Item = (
         })
 }
 
-/// Touch-ups saved per photo, one small file each. Like the mask cache, a photo is
-/// identified by its path, size and modified time, so a photo that changes starts clean.
-#[derive(Clone, Debug)]
-pub struct TouchUpStore {
-    dir: PathBuf,
-}
-
-#[derive(Serialize, Deserialize)]
-struct TouchUpFile {
-    /// For anyone looking in the folder; the file name is what's matched.
-    photo: PathBuf,
-    edits: Vec<Edit>,
-}
-
-impl TouchUpStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
-    }
-
-    /// `touchups` beside the presets file (in `~/Library/Application Support/Headshot-Studio`
-    /// on macOS).
-    pub fn default_dir() -> Option<PathBuf> {
-        config_dir().map(|dir| dir.join("touchups"))
-    }
-
-    /// The saved touch-ups for `photo`, or none.
-    pub fn get(&self, photo: &Path) -> Vec<Edit> {
-        self.file_for(photo)
-            .and_then(|file| std::fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice::<TouchUpFile>(&bytes).ok())
-            .map(|saved| saved.edits)
-            .unwrap_or_default()
-    }
-
-    /// Saves `edits` for `photo`; none removes the file.
-    pub fn put(&self, photo: &Path, edits: &[Edit]) -> Result<()> {
-        let Some(file) = self.file_for(photo) else {
-            return Ok(()); // can't identify an unreadable file; nothing to keep
-        };
-        if edits.is_empty() {
-            return match std::fs::remove_file(&file) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Write {
-                    path: file,
-                    source: error,
-                }),
-                _ => Ok(()),
-            };
-        }
-        let saved = TouchUpFile {
-            photo: photo.to_owned(),
-            edits: edits.to_vec(),
-        };
-        let json = serde_json::to_vec(&saved).map_err(|error| Error::Write {
-            path: file.clone(),
-            source: std::io::Error::other(error),
-        })?;
-        write_safely(&file, &json)
-    }
-
-    fn file_for(&self, photo: &Path) -> Option<PathBuf> {
-        let meta = std::fs::metadata(photo).ok()?;
-        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        let path = std::fs::canonicalize(photo).ok()?;
-        // A hash that stays the same between versions of Rust, unlike the standard one,
-        // so saved work is always found again.
-        let mut hash = Fnv::default();
-        hash.write(path.to_string_lossy().as_bytes());
-        hash.write(&meta.len().to_le_bytes());
-        hash.write(&modified.as_nanos().to_le_bytes());
-        Some(self.dir.join(format!("{:016x}.json", hash.0)))
-    }
-}
-
-/// FNV-1a, 64 bits.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fnv {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,34 +390,5 @@ mod tests {
             "the blob is gone at half size too"
         );
         assert!(small != half, "the edits changed the small mask");
-    }
-
-    #[test]
-    fn saved_touch_ups_come_back_until_the_photo_changes() {
-        let dir = std::env::temp_dir().join(format!("headshot-touchups-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let photo = dir.join("p.jpg");
-        std::fs::write(&photo, b"first version").unwrap();
-        let store = TouchUpStore::new(dir.join("touchups"));
-        let edits = vec![
-            Edit::Erase(line(5.0, 0.5, &[[1.0, 2.0], [3.5, 4.25]])),
-            Edit::RemovePiece { x: 7.0, y: 8.0 },
-        ];
-
-        assert!(store.get(&photo).is_empty());
-        store.put(&photo, &edits).unwrap();
-        assert_eq!(store.get(&photo), edits);
-
-        store.put(&photo, &[]).unwrap();
-        assert!(store.get(&photo).is_empty(), "clearing removes them");
-        store.put(&photo, &edits).unwrap();
-
-        std::fs::write(&photo, b"a different, longer version").unwrap();
-        assert!(
-            store.get(&photo).is_empty(),
-            "a changed photo must not get the old touch-ups"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

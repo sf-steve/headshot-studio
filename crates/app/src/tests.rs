@@ -163,6 +163,7 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
         thumb: None,
         thumb_dirty: true,
         touch_ups: touch_up::TouchUps::default(),
+        unsaved: false,
     });
     let last = studio.items.len() - 1;
     studio.select(last);
@@ -442,6 +443,51 @@ fn remove_piece_takes_a_stray_blob_but_not_the_person() {
     assert!(
         harness
             .query_by_label_contains("part of the person")
+            .is_none()
+    );
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_photo_comes_back_where_it_was_left_and_the_last_batch_can_be_reopened() {
+    let dir = temp_dir("reopen");
+    let photo = dir.join("person.jpg");
+    std::fs::write(&photo, b"not really a photo").unwrap();
+    let mut harness = studio_without_model(&dir);
+    harness.get_by_label("Add photos…");
+    assert!(
+        harness
+            .query_by_label_contains("Reopen last photos")
+            .is_none()
+    );
+    add_person_at(&mut harness, photo.clone(), false);
+    // As adding a photo does.
+    harness.state_mut().batch_unsaved = true;
+
+    // Drag the person down; it's saved once the mouse is let go.
+    harness.drag_at(PREVIEW_CENTRE);
+    harness.step();
+    for i in 1..=5 {
+        harness.hover_at(PREVIEW_CENTRE + vec2(0.0, i as f32 * 10.0));
+        harness.step();
+    }
+    harness.drop_at(PREVIEW_CENTRE + vec2(0.0, 50.0));
+    harness.run_steps(3);
+    let nudge = harness.state().items[0].nudge;
+    assert!(nudge.y > 0.02, "{nudge:?}");
+    assert!(!harness.state().items[0].unsaved);
+    drop(harness);
+
+    // Next time, the window offers the photos again, each where it was left.
+    let mut harness = studio_without_model(&dir);
+    click(&mut harness, "Reopen last photos (1)");
+    assert_eq!(harness.state().items.len(), 1);
+    assert_eq!(harness.state().items[0].path, photo);
+    assert_eq!(harness.state().items[0].nudge, nudge);
+    assert!(
+        harness
+            .query_by_label_contains("Reopen last photos")
             .is_none()
     );
     drop(harness);

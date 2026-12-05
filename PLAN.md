@@ -396,12 +396,18 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
 
 Four improvements on the `enhancements-2` branch, one commit each. Mac signing and notarising was left out for now.
 
-- [ ] **14. Everything about a photo is saved, and the last batch can be reopened.**
+- [x] **14. Everything about a photo is saved, and the last batch can be reopened.**
   - Today touch-ups come back when a photo is added again, but its position doesn't, which is inconsistent and loses work.
   - The per-photo file grows to hold everything set for that photo: position, edge and colour (milestones 15 and 16), and touch-ups. It moves from `touchups/` to `photos/` beside `presets.json`, named the same way (stable hash of path, size and modified time). Older files carry no position, so it's optional when reading. Touch-ups saved in the day before this aren't carried over: the feature was never released.
   - The list of photos is saved too, and when the window opens empty, "Reopen last photos (N)" adds them again, each with its own settings. So last month's batch can be redone with a new preset in two clicks.
   - The CLI applies a photo's saved position as well as its touch-ups, so its output matches the app. `--nudge-x`, `--nudge-y` and `--zoom` still override it. `--touch-ups` becomes `--photo-settings <dir>`.
   - Tests: core, settings round-trip and old files without a position still read; UI, a nudged photo comes back nudged, and the reopen button brings back the batch.
+
+  **Results (2026-12-05):**
+  - `PhotoSettings` (position and touch-ups for now) and `PhotoStore` live in `photo.rs`. Settings back at their defaults remove the photo's file.
+  - The app saves a photo's settings once the mouse is let go, as it does the export settings, so a drag doesn't write a file every frame. Removing a photo or clearing the list saves first. A failure shows under Photos.
+  - The batch list (`photos/last-batch.json`) is only written when there are photos, so after "Clear all" the button still offers them. Photos that have since been moved or deleted are left out.
+  - CLI, on a real photo with a saved position: the output moved and shrank as saved, and `--nudge-y 0` put it back to the defaults (any of the three flags replaces the whole saved position).
 
 - [ ] **15. Edge controls: tighten and soften.**
   - On a contrasting background, a faint light halo shows where the old background clings to the edge of the hair. Brushing that off every photo is tedious.

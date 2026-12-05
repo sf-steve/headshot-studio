@@ -5,8 +5,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
     Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Format, Look, Mask, MaskCache, Nudge,
-    Photo, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source, TouchUpStore, analyse,
-    apply_edits, cutout, default_model_path, load, photos_in, plan_outputs, render, save_image,
+    Photo, PhotoSettings, PhotoStore, PngSize, Preset, PresetLibrary, Quality, Segmenter, Source,
+    analyse, apply_edits, cutout, default_model_path, load, photos_in, plan_outputs, render,
+    save_image,
 };
 
 #[derive(Parser)]
@@ -45,17 +46,18 @@ enum Command {
         #[command(flatten)]
         export: ExportArgs,
 
-        /// Move right by this fraction of the canvas width (negative moves left).
-        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-        nudge_x: f32,
+        /// Move right by this fraction of the canvas width (negative moves left). With
+        /// --nudge-y and --zoom, replaces the position saved in the app.
+        #[arg(long, allow_negative_numbers = true)]
+        nudge_x: Option<f32>,
 
         /// Move down by this fraction of the canvas height (negative moves up).
-        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
-        nudge_y: f32,
+        #[arg(long, allow_negative_numbers = true)]
+        nudge_y: Option<f32>,
 
         /// Enlarge (above 1) or shrink (below 1) the person.
-        #[arg(long, default_value_t = 1.0)]
-        zoom: f32,
+        #[arg(long)]
+        zoom: Option<f32>,
     },
 
     /// Frame every photo in a folder with one preset.
@@ -110,9 +112,10 @@ struct Engine {
     #[arg(long)]
     mask_cache: Option<PathBuf>,
 
-    /// Folder of touch-ups made in the app. Defaults to the app's own.
+    /// Folder of photo settings made in the app (position and touch-ups). Defaults to the
+    /// app's own.
     #[arg(long)]
-    touch_ups: Option<PathBuf>,
+    photo_settings: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -247,11 +250,15 @@ fn main() -> Result<()> {
                 (None, None) => bail!("give -o <file> or --out-dir <folder>"),
             };
             let settings = export.settings(io.output.as_deref())?;
-            let nudge = Nudge {
-                x: nudge_x,
-                y: nudge_y,
-                zoom,
-            };
+            // Any of them replaces the saved position; the others take their defaults.
+            let nudge = (nudge_x.is_some() || nudge_y.is_some() || zoom.is_some()).then(|| {
+                let default = Nudge::default();
+                Nudge {
+                    x: nudge_x.unwrap_or(default.x),
+                    y: nudge_y.unwrap_or(default.y),
+                    zoom: zoom.unwrap_or(default.zoom),
+                }
+            });
             run_framed(&io.inputs, &destination, &engine, &look, &settings, nudge)
         }
         Command::Batch {
@@ -272,7 +279,7 @@ fn main() -> Result<()> {
                 &engine,
                 &look,
                 &settings,
-                Nudge::default(),
+                None,
             )
         }
         Command::Presets { presets } => run_presets(presets),
@@ -301,7 +308,7 @@ fn targets(io: &InputOutput, mut name: impl FnMut(&Path) -> String) -> Result<Ve
 /// Gets masks from the cache, running the model (loaded on first need) for the rest.
 struct Masks {
     cache: Option<MaskCache>,
-    touch_ups: Option<TouchUpStore>,
+    photos: Option<PhotoStore>,
     model_path: PathBuf,
     segmenter: Option<Segmenter>,
 }
@@ -315,25 +322,34 @@ impl Masks {
                 .clone()
                 .or_else(MaskCache::default_dir)
                 .map(|dir| MaskCache::new(dir, &model_path)),
-            touch_ups: engine
-                .touch_ups
+            photos: engine
+                .photo_settings
                 .clone()
-                .or_else(TouchUpStore::default_dir)
-                .map(TouchUpStore::new),
+                .or_else(PhotoStore::default_dir)
+                .map(PhotoStore::new),
             model_path,
             segmenter: None,
         }
     }
 
-    /// The photo and its mask, with any touch-ups made in the app.
-    fn load(&mut self, input: &Path) -> Result<(Photo, Mask)> {
+    /// The photo and its mask, with any touch-ups made in the app, and what else was set
+    /// for it there.
+    fn load(&mut self, input: &Path) -> Result<(Photo, Mask, PhotoSettings)> {
         let (photo, mut mask) = self.load_untouched(input)?;
-        let edits = self.touch_ups.as_ref().map(|store| store.get(input));
-        if let Some(edits) = edits.filter(|edits| !edits.is_empty()) {
-            eprintln!("{}: {} touch-ups applied", input.display(), edits.len());
-            apply_edits(&mut mask, &edits, 1.0);
+        let settings = self
+            .photos
+            .as_ref()
+            .map(|store| store.get(input))
+            .unwrap_or_default();
+        if !settings.edits.is_empty() {
+            eprintln!(
+                "{}: {} touch-ups applied",
+                input.display(),
+                settings.edits.len()
+            );
+            apply_edits(&mut mask, &settings.edits, 1.0);
         }
-        Ok((photo, mask))
+        Ok((photo, mask, settings))
     }
 
     fn load_untouched(&mut self, input: &Path) -> Result<(Photo, Mask)> {
@@ -378,7 +394,7 @@ fn run_cutout(io: &InputOutput, engine: &Engine, write_mask: bool) -> Result<()>
     let targets = targets(io, |input| format!("{}.cutout.png", stem(input)))?;
     let mut masks = Masks::new(engine);
     for (input, target) in io.inputs.iter().zip(&targets) {
-        let (photo, mask) = masks.load(input)?;
+        let (photo, mask, _) = masks.load(input)?;
         save(&cutout(&photo, &mask), target)?;
         if write_mask {
             save(
@@ -397,7 +413,7 @@ fn run_framed(
     engine: &Engine,
     look: &LookArgs,
     settings: &ExportSettings,
-    nudge: Nudge,
+    nudge: Option<Nudge>,
 ) -> Result<()> {
     let library = load_presets(look.presets.clone())?;
     let presets = look
@@ -431,7 +447,7 @@ fn run_framed(
     let mut masks = Masks::new(engine);
     let (mut files, mut done, mut to_check, mut failed) = (0, 0, Vec::new(), Vec::new());
     for (input, outputs) in inputs.iter().zip(&plan) {
-        let (photo, mask) = match masks.load(input) {
+        let (photo, mask, saved) = match masks.load(input) {
             Ok(loaded) => loaded,
             Err(error) => {
                 eprintln!("{}: {}", input.display(), describe(&error));
@@ -450,6 +466,7 @@ fn run_framed(
             factor: 1.0,
             subject: &subject,
         };
+        let nudge = nudge.unwrap_or(saved.nudge);
         let mut notes = Vec::new();
         let mut photo_failed = false;
         for output in outputs {

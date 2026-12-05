@@ -18,9 +18,9 @@ use eframe::egui::{
 };
 use headshot_core::{
     Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look, Mask,
-    MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, Placement, PngSize, Preset,
-    PresetLibrary, Quality, Reduced, SharedPresets, Source, TouchUpStore, default_model_path,
-    is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
+    MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PhotoSettings, PhotoStore,
+    Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
+    default_model_path, is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
 };
 use touch_up::{Brush, TouchUp, TouchUps, View};
 use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
@@ -126,9 +126,19 @@ struct Item {
     thumb: Option<TextureHandle>,
     thumb_dirty: bool,
     touch_ups: TouchUps,
+    /// Its settings changed since they were last saved.
+    unsaved: bool,
 }
 
 impl Item {
+    /// What's been set for this photo, as it's saved.
+    fn settings(&self) -> PhotoSettings {
+        PhotoSettings {
+            nudge: self.nudge,
+            edits: self.touch_ups.edits.clone(),
+        }
+    }
+
     fn prepared(&self) -> Option<&Prepared> {
         match &self.state {
             ItemState::Ready(prepared) => Some(prepared),
@@ -227,8 +237,14 @@ struct Studio {
     brush: Brush,
     /// How the preview was last drawn in touch-up mode (`None` outside it).
     preview_view: Option<View>,
-    /// Where each photo's touch-ups are saved.
-    touch_ups: Option<TouchUpStore>,
+    /// Where what's set for each photo (position, touch-ups) is saved, and the last batch.
+    photo_store: Option<PhotoStore>,
+    /// Why a photo's settings or the batch list couldn't be saved, if they couldn't.
+    photo_save_error: Option<String>,
+    /// The photos open last time, offered again while the list is empty.
+    last_batch: Vec<PathBuf>,
+    /// The list of photos changed and should be remembered.
+    batch_unsaved: bool,
 
     export: ExportState,
     /// Where the running or last export was written, for its message.
@@ -267,7 +283,15 @@ impl Studio {
             Some(Ok(settings)) => (settings, None),
             None => (ExportSettings::default(), None),
         };
-        let touch_ups = touch_up::store_beside(presets_path.as_deref());
+        // Beside the presets file, where the CLI looks for them too.
+        let photo_store = presets_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| PhotoStore::new(dir.join("photos")));
+        let last_batch = photo_store
+            .as_ref()
+            .map(PhotoStore::last_batch)
+            .unwrap_or_default();
         let mut studio = Self {
             worker,
             replies,
@@ -301,7 +325,10 @@ impl Studio {
             touching_up: None,
             brush: Brush::default(),
             preview_view: None,
-            touch_ups,
+            photo_store,
+            photo_save_error: None,
+            last_batch,
+            batch_unsaved: false,
             export: ExportState::Idle,
             export_folder: None,
             settings,
@@ -626,24 +653,27 @@ impl Studio {
             if self.items.iter().any(|item| item.path == path) {
                 continue;
             }
-            let edits = self
-                .touch_ups
+            // What was set for this photo last time, if anything.
+            let saved = self
+                .photo_store
                 .as_ref()
                 .map(|store| store.get(&path))
                 .unwrap_or_default();
             // The worker only stops when the window closes, so this can't fail while we run.
             let _ = self
                 .worker
-                .send(Request::Prepare(path.clone(), edits.clone()));
+                .send(Request::Prepare(path.clone(), saved.edits.clone()));
             self.items.push(Item {
                 path,
                 state: ItemState::Waiting,
-                nudge: Nudge::default(),
+                nudge: saved.nudge,
                 notes: Vec::new(),
                 thumb: None,
                 thumb_dirty: false,
-                touch_ups: TouchUps::new(edits),
+                touch_ups: TouchUps::new(saved.edits),
+                unsaved: false,
             });
+            self.batch_unsaved = true;
         }
         if self.selected.is_none() && !self.items.is_empty() {
             self.select(0);
@@ -660,8 +690,10 @@ impl Studio {
 
     fn remove_selected(&mut self) {
         self.finish_touch_up();
+        self.save_photos();
         let Some(index) = self.selected else { return };
         self.items.remove(index);
+        self.batch_unsaved = true;
         self.selected = if self.items.is_empty() {
             None
         } else {
@@ -672,6 +704,8 @@ impl Studio {
 
     fn clear(&mut self) {
         self.finish_touch_up();
+        self.save_photos();
+        // The batch list keeps these photos, so they can be opened again.
         self.items.clear();
         self.selected = None;
         self.preview_dirty = true;
@@ -681,10 +715,37 @@ impl Studio {
         self.items.get(self.selected?)
     }
 
+    /// Saves the settings of photos that changed, and the list of photos. A drag changes
+    /// them every frame, so this waits until the mouse is let go.
+    fn save_photos(&mut self) {
+        let Some(store) = &self.photo_store else {
+            return;
+        };
+        let mut errors = Vec::new();
+        for item in self.items.iter_mut().filter(|item| item.unsaved) {
+            item.unsaved = false;
+            if let Err(error) = store.put(&item.path, &item.settings()) {
+                errors.push(format!("{}: {error}", file_name(&item.path)));
+            }
+        }
+        // An empty list is never saved, so "Clear all" can be undone by reopening.
+        if std::mem::take(&mut self.batch_unsaved) && !self.items.is_empty() {
+            let paths: Vec<PathBuf> = self.items.iter().map(|item| item.path.clone()).collect();
+            if let Err(error) = store.set_last_batch(&paths) {
+                errors.push(format!("the list of photos: {error}"));
+            }
+            self.last_batch = paths;
+        }
+        if !errors.is_empty() {
+            self.photo_save_error = Some(format!("Couldn't save {}", errors.join("; ")));
+        }
+    }
+
     /// Changes the selected photo's position adjustment.
     fn set_nudge(&mut self, nudge: Nudge) {
         if let Some(item) = self.selected.and_then(|i| self.items.get_mut(i)) {
             item.nudge = nudge;
+            item.unsaved = true;
             item.thumb_dirty = true;
             self.preview_dirty = true;
             self.moving = true;
@@ -1148,6 +1209,19 @@ impl Studio {
             }
         });
         ui.small("Or drop photos or folders onto the window.");
+        if self.items.is_empty() && !self.last_batch.is_empty() {
+            let count = self.last_batch.len();
+            if ui
+                .button(format!("Reopen last photos ({count})"))
+                .on_hover_text("The photos from last time, each as you left it.")
+                .clicked()
+            {
+                self.add(self.last_batch.clone());
+            }
+        }
+        if let Some(error) = &self.photo_save_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         if !self.items.is_empty() {
             let waiting = self
                 .items
@@ -2186,8 +2260,13 @@ impl eframe::App for Studio {
             ctx.request_repaint();
         }
         self.moving = false;
-        if self.settings_dirty && !ctx.input(|i| i.pointer.any_down()) {
+        let mouse_up = !ctx.input(|i| i.pointer.any_down());
+        if self.settings_dirty && mouse_up {
             self.save_settings();
+        }
+        let photos_unsaved = self.batch_unsaved || self.items.iter().any(|item| item.unsaved);
+        if photos_unsaved && mouse_up {
+            self.save_photos();
         }
         if self.refresh_thumbs(&ctx) {
             ctx.request_repaint();
