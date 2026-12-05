@@ -26,6 +26,8 @@ use worker::{ExportBatch, ExportJob, ExportOutput, Prepared, Reply, Request};
 /// The preview is rendered at the size it's shown, in screen pixels, but no bigger than
 /// the preset itself, and never more than this on its long edge.
 const MAX_PREVIEW_EDGE: u32 = 4096;
+/// Sizes offered as tick boxes in the Export section, by long edge in pixels.
+const COMMON_SIZES: [u32; 5] = [2000, 600, 400, 300, 150];
 /// Zoom levels for the - and + buttons, in screen pixels per exported pixel.
 const ZOOM_STEPS: [f32; 10] = [0.1, 0.25, 0.33, 0.5, 0.67, 1.0, 1.5, 2.0, 4.0, 8.0];
 /// Long edge of list thumbnails, in pixels (drawn at half that, for sharp Retina display).
@@ -220,7 +222,7 @@ struct Studio {
     /// The settings changed and should be saved once the mouse is let go.
     settings_dirty: bool,
     settings_error: Option<String>,
-    /// The extra sizes as typed, kept while they don't yet make sense.
+    /// A size being typed into "Other size", not yet added.
     sizes_text: String,
     sizes_error: Option<String>,
     /// The export options window is showing.
@@ -249,7 +251,6 @@ impl Studio {
             Some(Ok(settings)) => (settings, None),
             None => (ExportSettings::default(), None),
         };
-        let sizes_text = sizes_text(&settings.extra_sizes);
         let mut studio = Self {
             worker,
             replies,
@@ -284,7 +285,7 @@ impl Studio {
             settings_path,
             settings_dirty: false,
             settings_error,
-            sizes_text,
+            sizes_text: String::new(),
             sizes_error: None,
             options_open: false,
         };
@@ -830,8 +831,29 @@ impl Studio {
         self.active_backdrop().is_some()
             && self.current_preset().is_some()
             && self.settings.name_problem().is_none()
-            && self.sizes_error.is_none()
             && !matches!(self.export, ExportState::Running { .. })
+    }
+
+    /// The presets an export uses, without loading their backgrounds: cheap enough for
+    /// the summary, which is drawn every frame.
+    fn export_presets(&self) -> Vec<&Preset> {
+        let Some(current) = self.current_preset() else {
+            return Vec::new();
+        };
+        let mut presets = vec![current];
+        if let Some(library) = &self.library {
+            for preset in self
+                .settings
+                .also_presets
+                .iter()
+                .filter_map(|n| library.find(n))
+            {
+                if !presets.iter().any(|p| p.name == preset.name) {
+                    presets.push(preset);
+                }
+            }
+        }
+        presets
     }
 
     /// The presets an export uses: the one on screen, then any others ticked, each with
@@ -1445,14 +1467,12 @@ impl Studio {
     fn export_section(&mut self, ui: &mut egui::Ui) {
         ui.strong("Export");
         ui.small(self.export_summary());
+        self.sizes_list(ui);
         if ui.button("Export options…").clicked() {
             self.options_open = true;
         }
         if let Some(problem) = self.settings.name_problem() {
             ui.colored_label(ui.visuals().error_fg_color, problem);
-        }
-        if let Some(error) = &self.sizes_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if let Some(error) = &self.settings_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1516,10 +1536,104 @@ impl Studio {
         self.options_open = open && !done;
     }
 
-    /// One line saying what an export will write, such as "PNG, 2 presets, 3 sizes".
+    /// The sizes to export, as tick boxes: the preset's own (always), common ones and any
+    /// typed in. Each shows its real width and height for the preset on screen.
+    fn sizes_list(&mut self, ui: &mut egui::Ui) {
+        let Some(preset) = self.current_preset().cloned() else {
+            return;
+        };
+        ui.add_space(2.0);
+        ui.label("Sizes");
+        let own = preset.width.max(preset.height);
+        let size_text = |edge| {
+            let (width, height) = scaled_size(&preset, edge);
+            format!("{width} x {height}")
+        };
+        let mut always = true;
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(
+                &mut always,
+                format!("{} (the preset's size)", size_text(own)),
+            ),
+        );
+
+        let mut extra = self.settings.extra_sizes.clone();
+        let mut offered: Vec<u32> = COMMON_SIZES
+            .iter()
+            .chain(&extra)
+            .copied()
+            .filter(|&edge| edge != own)
+            .collect();
+        offered.sort_unstable_by(|a, b| b.cmp(a));
+        offered.dedup();
+        // Side by side, wrapping, so the Export buttons stay in view.
+        ui.horizontal_wrapped(|ui| {
+            for edge in offered {
+                let mut ticked = extra.contains(&edge);
+                let hint =
+                    format!("{edge} pixels on the long edge. Other presets keep their own shape.");
+                if ui
+                    .checkbox(&mut ticked, size_text(edge))
+                    .on_hover_text(hint)
+                    .changed()
+                {
+                    if ticked {
+                        extra.push(edge);
+                    } else {
+                        extra.retain(|&e| e != edge);
+                    }
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            let field = labelled(ui, "Other size", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.sizes_text)
+                        .hint_text("pixels")
+                        .desired_width(60.0),
+                )
+            });
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Add").clicked() || entered {
+                match ExportSettings::parse_sizes(&self.sizes_text) {
+                    Ok(sizes) => {
+                        for size in sizes {
+                            if !extra.contains(&size) {
+                                extra.push(size);
+                            }
+                        }
+                        self.sizes_text.clear();
+                        self.sizes_error = None;
+                    }
+                    Err(error) => self.sizes_error = Some(error),
+                }
+            }
+        });
+        if let Some(error) = &self.sizes_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if extra != self.settings.extra_sizes {
+            self.settings.extra_sizes = extra;
+            self.settings_dirty = true;
+        }
+        ui.add_space(2.0);
+    }
+
+    /// One line saying what an export will write, such as "PNG, 2 presets, 3 sizes
+    /// (24 files)".
     fn export_summary(&self) -> String {
-        let presets = self.export_looks().map_or(1, |looks| looks.len());
-        let sizes = 1 + self.settings.extra_sizes.len();
+        let looks = self.export_presets();
+        let presets = looks.len().max(1);
+        let sizes = self
+            .current_preset()
+            .map_or(1, |preset| self.settings.sizes(preset).len());
+        let files: usize = looks
+            .iter()
+            .map(|preset| self.settings.sizes(preset).len())
+            .sum::<usize>()
+            * self.items.iter().filter(|i| i.exportable()).count();
         let mut format = self.settings.format.describe().to_string();
         if self.settings.format == Format::Jpeg {
             format.push_str(&format!(" at quality {}", self.settings.jpeg_quality));
@@ -1536,7 +1650,13 @@ impl Studio {
         if self.settings.folder_per_preset {
             parts.push("a folder per preset".into());
         }
-        parts.join(", ")
+        let mut summary = parts.join(", ");
+        match files {
+            0 => {}
+            1 => summary.push_str(" (1 file)"),
+            _ => summary.push_str(&format!(" ({files} files)")),
+        }
+        summary
     }
 
     fn export_options(&mut self, ui: &mut egui::Ui) {
@@ -1575,19 +1695,7 @@ impl Studio {
         }
 
         ui.add_space(4.0);
-        let sizes = labelled(ui, "Extra sizes", |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.sizes_text).desired_width(120.0))
-        });
-        if sizes.changed() {
-            match ExportSettings::parse_sizes(&self.sizes_text) {
-                Ok(sizes) => {
-                    settings.extra_sizes = sizes;
-                    self.sizes_error = None;
-                }
-                Err(error) => self.sizes_error = Some(error),
-            }
-        }
-        ui.small("Long edge in pixels, such as 2000, 400. The preset's own size is always saved.");
+        ui.small("Sizes are ticked in the Export section, beside the Export buttons.");
 
         ui.add_space(4.0);
         labelled(ui, "File names", |ui| {
@@ -2043,15 +2151,6 @@ fn colour_field(ui: &mut egui::Ui, text: &str, colour: &mut Color) -> bool {
         changed
     })
     .inner
-}
-
-/// Sizes as they'd be typed: "2000, 400".
-fn sizes_text(sizes: &[u32]) -> String {
-    sizes
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A paler version of `colour`, as the other end of a new gradient.

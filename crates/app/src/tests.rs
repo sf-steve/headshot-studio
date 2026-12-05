@@ -463,10 +463,13 @@ fn export_options_are_remembered_between_runs() {
     click(&mut harness, "JPEG");
     click(&mut harness, "Sunrise");
     click(&mut harness, "A folder for each preset");
-    retype(&mut harness, "Extra sizes", "2000, 400");
     retype(&mut harness, "File names", "{photo} {preset} {size}");
     click(&mut harness, "Done");
     assert!(!harness.state().options_open);
+    // Sizes are tick boxes beside the Export buttons, showing their width and height.
+    harness.get_by_label("1000 x 1000 (the preset's size)");
+    click(&mut harness, "2000 x 2000");
+    click(&mut harness, "400 x 400");
     harness.get_by_label("JPEG at quality 90, 2 presets, 3 sizes, a folder per preset");
     let chosen = harness.state().settings.clone();
     assert_eq!(chosen.format, Format::Jpeg);
@@ -478,24 +481,53 @@ fn export_options_are_remembered_between_runs() {
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
     assert_eq!(harness.state().settings, chosen);
-    assert_eq!(harness.state().sizes_text, "2000, 400");
     harness.get_by_label("JPEG at quality 90, 2 presets, 3 sizes, a folder per preset");
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn bad_sizes_or_file_names_stop_export_and_say_why() {
+fn other_sizes_are_checked_before_they_are_added() {
+    let dir = temp_dir("other-sizes");
+    let mut harness = studio_without_model(&dir);
+    harness.run_steps(2);
+
+    // Not a number, or too small: refused with the reason, and nothing added.
+    retype(&mut harness, "Other size", "big");
+    click(&mut harness, "Add");
+    harness.get_by_label("'big' isn't a whole number of pixels.");
+    retype(&mut harness, "Other size", "5");
+    click(&mut harness, "Add");
+    harness.get_by_label_contains("Sizes must be from 16");
+    assert!(harness.state().settings.extra_sizes.is_empty());
+
+    // A good one joins the list, ticked, and the field empties for the next.
+    retype(&mut harness, "Other size", "512");
+    click(&mut harness, "Add");
+    assert_eq!(harness.state().settings.extra_sizes, [512]);
+    assert!(harness.state().sizes_error.is_none());
+    assert!(harness.state().sizes_text.is_empty());
+    harness.get_by_label("512 x 512");
+    harness.get_by_label("PNG, this preset, 2 sizes");
+
+    // A portrait preset shows each size's real shape.
+    harness.state_mut().settings.extra_sizes = vec![300];
+    let library = harness.state_mut().library.as_mut().unwrap();
+    library.presets[0].width = 800;
+    library.presets[0].height = 1000;
+    harness.run_steps(3);
+    harness.get_by_label("240 x 300");
+    harness.get_by_label("800 x 1000 (the preset's size)");
+    drop(harness);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bad_file_names_stop_export_and_say_why() {
     let dir = temp_dir("export-problems");
     let mut harness = studio_without_model(&dir);
     harness.run_steps(2);
     click(&mut harness, "Export options…");
-    assert!(harness.state().can_export());
-
-    retype(&mut harness, "Extra sizes", "2000, big");
-    harness.get_by_label("'big' isn't a whole number of pixels.");
-    assert!(!harness.state().can_export());
-    retype(&mut harness, "Extra sizes", "2000");
     assert!(harness.state().can_export());
 
     retype(&mut harness, "File names", "{preset}-{date}");
@@ -756,9 +788,12 @@ fn drive_a_batch_session_end_to_end() {
     click(&mut harness, "JPEG");
     click(&mut harness, "Navy circle");
     click(&mut harness, "A folder for each preset");
-    retype(&mut harness, "Extra sizes", "300");
     shot(&mut harness, "3b-export-options");
     click(&mut harness, "Done");
+    click(&mut harness, "300 x 300");
+    // Two presets, two sizes each, for every photo.
+    harness.get_by_label_contains(&format!("({} files)", exportable * 4));
+    shot(&mut harness, "3b2-sizes-ticked");
     let options = out.join("exported-options");
     let _ = std::fs::remove_dir_all(&options);
     harness.state_mut().export_all_to(&options);

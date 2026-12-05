@@ -307,7 +307,7 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
   - The checkerboard behind transparent pictures only paints the visible part, so 800% stays quick.
   - Tests: two UI tests on a Retina-scale window (sizes at Fit and 100%, the readout, + and -, Cmd 0; scrolling pans when zoomed and resizes when fitted), and one worker test of the request order. The end-to-end session now runs at Retina scale, waits for the full-size copy, and screenshots Fit and 200%. Its peak memory is 2.4 GB (2.3 GB before), as only one full-size photo is held.
 
-- [ ] **11. Export sizes you can see.**
+- [x] **11. Export sizes you can see.**
   - "Extra sizes" exists, but only as a text field inside Export options, so it's easy to miss.
   - Plan:
     - The side panel's Export section lists the sizes as tick boxes: the preset's own size always, plus common sizes (2000, 600, 400, 300 and 150 on the long edge) and any others typed in.
@@ -315,6 +315,17 @@ Four improvements, built in this order on the `enhancements` branch, one commit 
     - An "Other size…" field adds a custom size to the list. The setting is still `extra_sizes` in `settings.json`, so the CLI's `--size` is unchanged.
     - The summary line and "Export all (N)" count the files that will be written.
   - Tests: ticking a size adds it to the settings and the file count; a custom size is validated as now.
+
+  **Results (2026-12-05):**
+  - The Export section shows:
+    - "Sizes", with the preset's own size as a greyed, always-ticked box ("1000 x 1000 (the preset's size)")
+    - 2000, 600, 400, 300 and 150 as tick boxes side by side, plus any added sizes. Each is labelled with its real width and height for the preset on screen, such as "240 x 300" on an 800 x 1000 preset.
+    - "Other size" with an Add button (or Enter). Bad entries are refused with the reason and nothing changes, so a half-typed size no longer blocks export.
+  - The text field in Export options is gone; that window now says where sizes are chosen. `extra_sizes` in `settings.json` and the CLI's `--size` are unchanged.
+  - The summary ends with the number of files an export will write, such as "JPEG at quality 90, 2 presets, 2 sizes, a folder per preset (16 files)".
+  - A first layout as a single column pushed the Export buttons off a MacBook-sized window (seen in an end-to-end screenshot), so the sizes wrap side by side.
+  - The summary no longer loads other presets' background images to count them. It used to do that on every frame whenever such a preset was ticked.
+  - Tests: one UI test adds sizes through Other size, including refusals and the real shape on a portrait preset. The settings-remembered test ticks sizes. The end-to-end session ticks 300 x 300 and checks the file count before exporting.
 
 - [ ] **12. Smaller PNGs.**
   - TinyPNG's big saving (2 MB to 500 KB on one headshot) comes from reducing the picture to at most 256 colours, with dithering so gradients don't band. A lossless squeeze alone usually saves 10 to 30%.
