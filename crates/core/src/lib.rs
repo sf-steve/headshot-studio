@@ -43,7 +43,7 @@ pub use preset::{Background, FramingTargets, PatternFit, Preset, PresetLibrary};
 pub use reduced::Reduced;
 pub use render::{Look, Rendered, Source, render, render_touch_up, scaled_size};
 pub use restore::{
-    FaceRestorer, Similarity, UPSCALE, Upscaler, align, model_io, paste_back, scale_for,
+    FaceRestorer, Similarity, UPSCALE, Upscaler, align, keep_shape, model_io, paste_back, scale_for,
 };
 pub use segment::{Device, Segmenter, default_model_path};
 pub use share::{ImportSummary, SharedPresets};

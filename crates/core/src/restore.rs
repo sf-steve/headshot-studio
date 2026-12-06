@@ -334,6 +334,29 @@ pub fn scale_for(face: &Face) -> f32 {
     (template_eyes / face.eye_distance().max(1.0)).clamp(1.0, 4.0)
 }
 
+/// Tones a restored face down: the broad shapes and shading (the face's outline, the
+/// nose, shadows under the eyes, smile lines) come from `original`, and only the fine
+/// detail (lashes, brows, iris edges, teeth) from `restored`. `radius` is the blur, in
+/// pixels of the 512 face, that divides the two: about 2 keeps the person's own face and
+/// adds sharpness; larger hands more to the model. Both faces are lined up the same way.
+pub fn keep_shape(original: &Photo, restored: &Photo, radius: f32) -> Photo {
+    let float = |photo: &Photo| image::DynamicImage::ImageRgb8(photo.clone()).into_rgb32f();
+    let (original, restored) = (float(original), float(restored));
+    let original_shape = imageops::blur(&original, radius);
+    let restored_shape = imageops::blur(&restored, radius);
+    let mut out = Photo::new(restored.width(), restored.height());
+    for (x, y, pixel) in out.enumerate_pixels_mut() {
+        let base = original_shape.get_pixel(x, y);
+        let full = restored.get_pixel(x, y);
+        let smooth = restored_shape.get_pixel(x, y);
+        for c in 0..3 {
+            let value = base[c] + (full[c] - smooth[c]);
+            pixel[c] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +452,31 @@ mod tests {
         assert!(scale_for(&face(40.0)) > scale_for(&face(80.0)));
         assert_eq!(scale_for(&face(5.0)), 4.0);
         assert_eq!(scale_for(&face(500.0)), 1.0);
+    }
+
+    #[test]
+    fn keeping_shape_takes_shading_from_the_original_and_detail_from_the_restored_face() {
+        // The original: a smooth left-to-right ramp, with no fine detail. The restored
+        // face: a different, flat shade with a fine checker pattern.
+        let original = Photo::from_fn(128, 128, |x, _| {
+            let v = (40 + x) as u8;
+            image::Rgb([v, v, v])
+        });
+        let restored = Photo::from_fn(128, 128, |x, y| {
+            let v = if (x + y) % 2 == 0 { 150 } else { 190 };
+            image::Rgb([v, v, v])
+        });
+        let kept = keep_shape(&original, &restored, 2.0);
+        let at = |photo: &Photo, x: u32, y: u32| f32::from(photo.get_pixel(x, y)[0]);
+        // Shading follows the original: averaged over a pair of pixels, the ramp is there.
+        let pair = |x: u32| (at(&kept, x, 64) + at(&kept, x + 1, 64)) / 2.0;
+        assert!((pair(30) - (at(&original, 30, 64) + 0.5)).abs() < 3.0);
+        assert!(pair(90) > pair(30) + 50.0, "the ramp is lost");
+        // Detail follows the restored face: neighbouring pixels still differ.
+        let step = (at(&kept, 64, 64) - at(&kept, 65, 64)).abs();
+        assert!(
+            step > 30.0,
+            "the checker is lost: neighbours differ by {step}"
+        );
     }
 }

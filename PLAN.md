@@ -498,6 +498,22 @@ On the `ui-two-scopes` branch.
   - **Framing, separately:** the same photo shows the tight-crop problem. Framing moves the person down so the body reaches the bottom edge, which leaves a small head at the foot of an empty canvas. That's for the framing code, not a model, and needs no licence.
   - Not done in the spike: the app, the GPU, and the mask cache (an enhanced photo gets a new mask, which is fine).
 
+  **Toning GFPGAN down, and the degraded-photo test (2026-12-06):**
+  - **Licence focus:** of the face models, only GFPGAN and RestoreFormer++ have Apache 2.0 code. Their weights still have no stated terms, and all of these models were trained on FFHQ, which NVIDIA publishes for non-commercial use. RestoreFormer++ did odd things to earrings, so GFPGAN is the one carried forward.
+  - **`keep_shape`** tones GFPGAN down, since it has no strength setting. The broad shapes and shading come from the original face, and only the fine detail from GFPGAN. The two are divided by a blur radius in the 512 face's pixels: 2 keeps the person's face, and larger hands more to the model. A plain mix with the original just trades airbrushing for blur.
+  - **The test** (`examples/restore_degraded.rs`): six sharp photos were degraded to the poor photo's quality. Each was shrunk to its 77-pixel eye distance, cropped to 400 x 400, blurred slightly and saved as a JPEG at quality 85 (22 to 28 KB, against the test photo's 34 KB). Then each was restored and compared with the sharp original, every face lined up by the same points. The original's are mapped back from the degraded photo, since lining it up by its own points made a separate difference that swamped everything else.
+  - **Shape error** (difference after a 3-pixel blur, inside the eyes-nose-mouth oval; lower is closer):
+
+    | | degraded | GFPGAN | keep 2 | keep 4 | CodeFormer 0.8 |
+    |---|---|---|---|---|---|
+    | range over 6 photos | 1.2 to 1.9 | 3.7 to 4.8 | 1.2 to 1.9 | 1.5 to 2.1 | 4.1 to 4.9 |
+
+    Keeping the shape at radius 2 stays exactly as true to the face as the input, while full GFPGAN and CodeFormer drift about 2.5 to 3 times as far.
+  - **Detail**, the part a restorer adds: correlated with the original's real fine detail at 0.39 to 0.48 for GFPGAN and keep 2, and 0.35 to 0.40 for CodeFormer. So a good part of what's added is real, but not all of it. By pixel difference, every restorer is further from the original's detail than the blurry input (an invented lash a pixel out costs more than a missing one), as expected for any restorer. Numbers can rank restorers, but can't show restoring is worth it; that's for the eye.
+  - **By eye** (`.scratch/face-restoration/7-` to `10-`): full GFPGAN removes freckles, lifts shadows under the eyes, brightens skin and drops one woman's teal eyeshadow, changing her eye colour too. Keep 2 keeps the shadows, the eyeshadow and the eye colour, and still sharpens lashes, brows, irises and teeth. It's the most faithful restorer on every measure and by eye.
+  - **Real-ESRGAN for the hair: no.** Hair comes out as a smooth, painted mass (strands and an afro's texture lost), and its waxy skin shows through at the edge of the face square. GFPGAN's square already covers most of the hair near the face, and its edge doesn't show. 27 to 30 seconds a photo on the CPU too.
+  - Speed: GFPGAN 1.2 to 1.4s a photo on the CPU.
+
 - [x] **20. Framing tightly cropped photos** (`tight-crop-framing` branch; 19 is the face restoration spike on its own branch).
   - A tight photo, cut just below the shoulders, was framed by moving the person down until the body reached the canvas bottom. The test photo (400 x 400, long hair, no neck found, so sized by a hair-and-shoulders width of 264 pixels) ended up with the head top at 54% of the canvas: a small head at the foot of an empty canvas.
   - **Now**, in `frame`:
