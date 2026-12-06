@@ -27,7 +27,7 @@ jobs:
         with:
           path: models
           key: model-${{ hashFiles('scripts/fetch-model.sh') }}
-      - run: scripts/fetch-model.sh 512
+      - run: scripts/fetch-model.sh 512 && scripts/fetch-model.sh sharpen
       - run: scripts/package-mac.sh
       - uses: actions/upload-artifact@v7
         with:
@@ -48,7 +48,7 @@ jobs:
         with:
           path: models
           key: model-${{ hashFiles('scripts/fetch-model.sh') }}
-      - run: scripts/fetch-model.sh 512
+      - run: scripts/fetch-model.sh 512 && scripts/fetch-model.sh sharpen
       - run: cargo build --release -p headshot-studio
       - name: Package
         run: |
@@ -58,7 +58,8 @@ jobs:
           cp target/release/headshot-studio.exe "$folder/Headshot Studio.exe"
           # ONNX Runtime's libraries, if the build linked them dynamically.
           cp target/release/*.dll "$folder/" 2>/dev/null || true
-          cp models/birefnet-512-fp16.onnx models/face_detection_yunet_2023mar.onnx "$folder/models/"
+          cp models/birefnet-512-fp16.onnx models/face_detection_yunet_2023mar.onnx \
+            models/gfpgan_1.4.onnx "$folder/models/"
           cp LICENSE "$folder/"
           (cd dist && 7z a -tzip -mx=1 "Headshot-Studio-$version-windows.zip" "Headshot Studio")
           ls -l dist

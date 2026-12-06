@@ -15,7 +15,9 @@ cd "$root"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 model="models/birefnet-512-fp16.onnx"
 face_model="models/face_detection_yunet_2023mar.onnx"
+sharpen_model="models/gfpgan_1.4.onnx"
 [ -f "$model" ] && [ -f "$face_model" ] || scripts/fetch-model.sh 512
+[ -f "$sharpen_model" ] || scripts/fetch-model.sh sharpen
 
 cargo build --release -p headshot-studio
 
@@ -25,7 +27,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resourc
 cp target/release/headshot-studio "$app/Contents/MacOS/"
 # -L: in target/ the library is a link into ort's download cache; copy the file itself.
 cp -L target/release/libwebgpu_dawn.dylib "$app/Contents/Frameworks/"
-cp "$model" "$face_model" "$app/Contents/Resources/models/"
+cp "$model" "$face_model" "$sharpen_model" "$app/Contents/Resources/models/"
 cp LICENSE "$app/Contents/Resources/"
 
 # The icon: every size macOS asks for, from the 1024px render (scripts/make-icons.sh).

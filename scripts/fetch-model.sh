@@ -14,9 +14,8 @@
 #
 # Revisions and checksums are pinned so a changed upstream file is caught.
 #
-# GFPGAN's code is Apache 2.0, but its weights have no stated terms, and it was trained on
-# FFHQ, which NVIDIA publishes for non-commercial use (PLAN.md, milestone 19). The ONNX
-# export is re-hosted by facefusion-assets; TencentARC publish only the PyTorch weights.
+# GFPGAN is Apache-2.0 (README); the releases bundle it. The ONNX export is re-hosted by
+# facefusion-assets, as TencentARC publish only the PyTorch weights.
 set -euo pipefail
 
 variant="${1:-512}"
