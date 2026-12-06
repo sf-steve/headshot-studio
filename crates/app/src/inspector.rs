@@ -98,14 +98,16 @@ impl Studio {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(can_redo, egui::Button::new("Redo").small())
-                    .on_hover_text("Shift Cmd Z: this photo's position, edge and colour")
+                    .on_hover_text(
+                        "Shift Cmd Z: this photo's position, edge, sharpening and colour",
+                    )
                     .clicked()
                 {
                     self.redo_placing();
                 }
                 if ui
                     .add_enabled(can_undo, egui::Button::new("Undo").small())
-                    .on_hover_text("Cmd Z: this photo's position, edge and colour")
+                    .on_hover_text("Cmd Z: this photo's position, edge, sharpening and colour")
                     .clicked()
                 {
                     self.undo_placing();
@@ -205,16 +207,30 @@ impl Studio {
         }
     }
 
-    /// Turns sharpening on or off for the selected photo: the worker prepares it again,
-    /// and the full-size copy is fetched again to match.
+    /// Turns sharpening on or off for the selected photo, as one undo step.
     fn set_sharpen(&mut self, sharpen: bool) {
         let Some(item) = self.selected.and_then(|index| self.items.get_mut(index)) else {
             return;
         };
+        item.begin_step();
         item.sharpen = sharpen;
         item.unsaved = true;
         item.thumb_dirty = true;
-        let request = Request::Prepare(item.path.clone(), item.touch_ups.edits.clone(), sharpen);
+        self.changed_step();
+        self.prepare_selected_again();
+    }
+
+    /// After "Sharpen face" changes (ticked, or by undo): the worker prepares the selected
+    /// photo again, and its full-size copy is fetched again to match.
+    pub(crate) fn prepare_selected_again(&mut self) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let request = Request::Prepare(
+            item.path.clone(),
+            item.touch_ups.edits.clone(),
+            item.sharpen,
+        );
         let _ = self.worker.send(request);
         self.detail = None;
         self.detail_mask = None;

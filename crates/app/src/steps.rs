@@ -1,5 +1,5 @@
-//! Undo and redo of a photo's position and its edge and colour settings, outside
-//! touch-up mode (touching up keeps its own history). A drag, a slider drag or a burst of
+//! Undo and redo of a photo's position, its edge and colour settings and "Sharpen face",
+//! outside touch-up mode (touching up keeps its own history). A drag, a slider drag or a burst of
 //! scrolling is one step: a step ends once the mouse is up and nothing has changed for a
 //! moment.
 
@@ -15,8 +15,9 @@ const QUIET: f64 = 0.3;
 /// Steps kept for each photo.
 const MAX_STEPS: usize = 200;
 
-/// Where a photo sits and how it's adjusted: what undo puts back.
-type Placing = (Nudge, Adjust);
+/// Where a photo sits, how it's adjusted, and whether its face is sharpened: what undo
+/// puts back.
+type Placing = (Nudge, Adjust, bool);
 
 #[derive(Default)]
 pub struct Steps {
@@ -28,7 +29,7 @@ pub struct Steps {
 
 impl Item {
     fn placing(&self) -> Placing {
-        (self.nudge, self.adjust)
+        (self.nudge, self.adjust, self.sharpen)
     }
 
     /// Call before changing the position or adjustments.
@@ -60,11 +61,14 @@ impl Item {
         !self.steps.future.is_empty()
     }
 
-    fn put_placing(&mut self, (nudge, adjust): Placing) {
+    /// Puts back a placing. True if that turned sharpening on or off, which needs the
+    /// photo prepared again.
+    fn put_placing(&mut self, (nudge, adjust, sharpen): Placing) -> bool {
         self.nudge = nudge;
         self.adjust = adjust;
         self.unsaved = true;
         self.thumb_dirty = true;
+        std::mem::replace(&mut self.sharpen, sharpen) != sharpen
     }
 }
 
@@ -108,7 +112,9 @@ impl Studio {
             return;
         };
         item.steps.future.push(item.placing());
-        item.put_placing(previous);
+        if item.put_placing(previous) {
+            self.prepare_selected_again();
+        }
         self.preview_dirty = true;
     }
 
@@ -122,7 +128,9 @@ impl Studio {
             return;
         };
         item.steps.past.push(item.placing());
-        item.put_placing(next);
+        if item.put_placing(next) {
+            self.prepare_selected_again();
+        }
         self.preview_dirty = true;
     }
 }

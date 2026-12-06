@@ -792,6 +792,39 @@ fn sharpen_face_is_offered_only_with_its_model_and_is_kept_with_the_photo() {
 }
 
 #[test]
+fn sharpen_face_is_one_undo_step_among_the_others() {
+    let dir = temp_dir("sharpen-undo");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    harness.state_mut().sharpen_model = true;
+    let moved = Nudge {
+        x: 0.1,
+        ..Nudge::default()
+    };
+    harness.state_mut().set_nudge(moved);
+    // Long enough, with the mouse up, for the move to be a step of its own.
+    harness.run_steps(40);
+    harness.get_by_label("Sharpen face").click();
+    harness.run_steps(40);
+    let state = |h: &Harness<'_, Studio>| (h.state().items[0].nudge, h.state().items[0].sharpen);
+    assert_eq!(state(&harness), (moved, true));
+
+    undo(&mut harness);
+    assert_eq!(
+        state(&harness),
+        (moved, false),
+        "the tick undone, the move kept"
+    );
+    undo(&mut harness);
+    assert_eq!(state(&harness), (Nudge::default(), false));
+    redo(&mut harness);
+    redo(&mut harness);
+    assert_eq!(state(&harness), (moved, true));
+    // Saved as it now is.
+    assert!(harness.state().items[0].settings().sharpen_face);
+}
+
+#[test]
 fn hold_to_see_before_shows_the_photo_unsharpened_only_while_held() {
     let dir = temp_dir("compare");
     let mut harness = studio_without_model(&dir);
