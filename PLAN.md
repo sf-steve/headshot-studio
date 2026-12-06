@@ -478,7 +478,7 @@ On the `ui-two-scopes` branch.
   - "Even out warmth" is greyed out with a single photo. Copy to says "Copy to N photos", or "Nothing would change" when every other photo already matches.
   - A scrolling area inside the presets window swallowed clicks on Save and Cancel in the UI tests, so the window isn't scrolled; the editor fits from the top of a 560-point window.
 
-- [ ] **19. Face restoration for poor photos (spike, `face-restoration` branch).**
+- [x] **19. Face restoration for poor photos (`face-restoration` branch): a spike, then "Sharpen face".**
   - Some photos arrive small, soft and compressed. The test case is a 400 x 400 JPEG of 34 KB with the face about 150 pixels across, cropped tight at the top and on one shoulder.
   - **This changes a non-goal:** restoration models redraw the face, which "the person's pixels are never redrawn" ruled out. It's explored here as a deliberate, per-photo choice the user makes, with a before and after.
   - Pipeline (`restore.rs`, and the `restore_spike` example): find the face and five points with YuNet; line the face up with the FFHQ template at 512 x 512; restore it; paste it back into the photo enlarged so the face is about template size (at most 4x), fading out towards the square's edges. The rest of the photo is enlarged by resampling, or by Real-ESRGAN. `scripts/fetch-restore-models.sh` fetches the models (1.3 GB, checksums pinned).
@@ -513,6 +513,17 @@ On the `ui-two-scopes` branch.
   - **By eye** (`.scratch/face-restoration/7-` to `10-`): full GFPGAN removes freckles, lifts shadows under the eyes, brightens skin and drops one woman's teal eyeshadow, changing her eye colour too. Keep 2 keeps the shadows, the eyeshadow and the eye colour, and still sharpens lashes, brows, irises and teeth. It's the most faithful restorer on every measure and by eye.
   - **Real-ESRGAN for the hair: no.** Hair comes out as a smooth, painted mass (strands and an afro's texture lost), and its waxy skin shows through at the edge of the face square. GFPGAN's square already covers most of the hair near the face, and its edge doesn't show. 27 to 30 seconds a photo on the CPU too.
   - Speed: GFPGAN 1.2 to 1.4s a photo on the CPU.
+
+  **"Sharpen face" in the app (2026-12-06):**
+  - **How:** `FaceSharpener` (restore.rs) restores the face with GFPGAN, keeps the original's shape at radius 2, and pastes it into the photo enlarged so the face reaches the model's size. It enlarges up to 4x, but never past 4096 pixels on the long edge. A face already within 15% of the model's size is left alone, since there's nothing to gain. The result is a `Reduced` with a factor above 1: an enlarged copy of the photo, with the mask enlarged to match. Previews and exports already draw from resized copies, so nothing else changes. The person is measured, framed, nudged and touched up in the photo's own pixels, so ticking the box never moves them. `Reduced::shrunk` makes the preview copy from the enlarged one.
+  - **Which face:** the one framing uses (`Subject::pick_face`, split out of `with_face`): believable, and in this person's head.
+  - **The app:** a "Face" section in This photo, between Touch-ups and Colour. It has the "Sharpen face" tick box, a line saying what came of it ("Sharpening…", "No face was found to sharpen.", "The face is big enough to be sharp already."), and "Hold to see before", which shows the photo unsharpened while it's held. Without the model the box is greyed out, and the section says the model isn't installed. The list marks the photo "Sharpened". The setting is saved with the photo (`PhotoSettings::sharpen_face`), and export uses it.
+  - **The worker:** it loads GFPGAN when it's first needed and keeps the last two sharpened photos, so selecting, previewing and exporting sharpen a photo only once. It unloads both, with the cut-out model, after a quiet minute. Requests to prepare, show at full size and export carry the photo's choice. A full-size copy asked for before the box changed is ignored when it arrives.
+  - **The CLI:** it sharpens photos with the box ticked in the app, and every photo with `--sharpen-face`. It sharpens from the touched-up mask, since it keeps nothing between photos.
+  - **The model:** `scripts/fetch-model.sh sharpen` fetches GFPGAN 1.4 as ONNX (340 MB, from the facefusion-assets re-host with its checksum pinned, since TencentARC publish only PyTorch weights) into `models/`. `HEADSHOT_SHARPEN_MODEL` points elsewhere. It isn't bundled in the release yet: that's a separate decision, given its licence terms and its size.
+  - **Measured:** sharpening takes 1.2 to 1.5s a photo on the CPU. Segmenting and sharpening three small photos in one run peaked at 2.6 GB, inside the 4 GB target.
+  - **Tests:** an enlarged copy, and one shrunk from it, draw like the photo itself; `sharpen_scale` leaves big faces alone and keeps within the limit; the setting is saved and loaded with the photo. UI tests cover the greyed-out box without the model, ticking it, the reason when it can't be done, and "Hold to see before" only while held. The end-to-end test sharpens the smallest face, takes screenshots sharpened and held, and checks that export changes only that photo's file.
+  - **Results:** on the poor test photo and two degraded ones through Navy (`.scratch/face-restoration/11-` and `12-`), the framing is identical. The eyes, brows and teeth come out sharper, the eyeshadow stays, and each person still looks like themselves.
 
 - [x] **20. Framing tightly cropped photos** (`tight-crop-framing` branch; 19 is the face restoration spike on its own branch).
   - A tight photo, cut just below the shoulders, was framed by moving the person down until the body reached the canvas bottom. The test photo (400 x 400, long hair, no neck found, so sized by a hair-and-shoulders width of 264 pixels) ended up with the head top at 54% of the canvas: a small head at the foot of an empty canvas.
@@ -615,4 +626,4 @@ Collect 10 to 15 real headshots, including some awkward ones: curly or flyaway h
 
 - Installers and auto-update: a zip on GitHub Releases is enough
 - Code signing and notarisation, for now. The release workflow can sign later with a Developer ID certificate.
-- Generative or AI background "replacement": the person's pixels are never redrawn
+- Generative or AI background "replacement": the person's pixels are never redrawn, except the face when "Sharpen face" is ticked for a photo (milestone 19), which is the user's choice for each photo, with a before and after

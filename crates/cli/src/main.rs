@@ -4,10 +4,11 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headshot_core::{
-    Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, FaceDetector, Format, Look, Mask,
-    MaskCache, Nudge, Photo, PhotoSettings, PhotoStore, PngSize, Preset, PresetLibrary, Quality,
-    Segmenter, Source, Subject, analyse, apply_edits, cutout, default_face_model_path,
-    default_model_path, load, photos_in, plan_outputs, render, save_image,
+    Backdrop, Color, DEFAULT_NAME_PATTERN, ExportSettings, Face, FaceDetector, FaceSharpener,
+    Format, Look, Mask, MaskCache, Nudge, Photo, PhotoSettings, PhotoStore, PngSize, Preset,
+    PresetLibrary, Quality, Reduced, Segmenter, Source, Subject, analyse, apply_edits, cutout,
+    default_face_model_path, default_model_path, default_sharpen_model_path, load, photos_in,
+    plan_outputs, render, save_image,
 };
 
 #[derive(Parser)]
@@ -121,6 +122,12 @@ struct Engine {
     /// to use another face model).
     #[arg(long)]
     no_faces: bool,
+
+    /// Sharpen every photo's face, as "Sharpen face" in the app does (photos with it ticked
+    /// there are sharpened anyway). Needs the face sharpening model
+    /// (scripts/fetch-model.sh sharpen).
+    #[arg(long)]
+    sharpen_face: bool,
 }
 
 #[derive(Args)]
@@ -319,6 +326,8 @@ struct Masks {
     /// The face model: `None` until it's first needed, then `Some(None)` if it isn't there
     /// or wasn't wanted.
     faces: Option<Option<FaceDetector>>,
+    /// The face sharpening model, the same way.
+    sharpener: Option<Option<FaceSharpener>>,
 }
 
 impl Masks {
@@ -338,20 +347,56 @@ impl Masks {
             model_path,
             segmenter: None,
             faces: engine.no_faces.then_some(None),
+            sharpener: None,
         }
     }
 
-    /// The subject with the face found in the photo, which sizes the head; unchanged if
-    /// there's no face model or no face.
-    fn with_face(&mut self, input: &Path, photo: &Photo, subject: Subject) -> Subject {
+    /// The faces in the photo, best first; none if there's no face model.
+    fn faces(&mut self, input: &Path, photo: &Photo) -> Vec<Face> {
         let Some(detector) = self.faces.get_or_insert_with(open_faces) else {
-            return subject;
+            return Vec::new();
         };
-        match detector.find(photo) {
-            Ok(faces) => subject.with_face(&faces, photo.width()),
+        detector.find(photo).unwrap_or_else(|error| {
+            eprintln!("{}: couldn't look for a face: {error}", input.display());
+            Vec::new()
+        })
+    }
+
+    /// The photo enlarged with the subject's face sharpened, and `mask` to match; `None`,
+    /// saying why, if it can't be.
+    fn sharpened(
+        &mut self,
+        input: &Path,
+        (photo, mask): (&Photo, &Mask),
+        subject: &Subject,
+        faces: &[Face],
+    ) -> Option<Reduced> {
+        let Some(face) = subject.pick_face(faces, photo.width()) else {
+            eprintln!("{}: no face found to sharpen", input.display());
+            return None;
+        };
+        let sharpener = self.sharpener.get_or_insert_with(open_sharpener).as_mut()?;
+        let started = Instant::now();
+        match sharpener.sharpen(photo, mask, face) {
+            Ok(Some(copy)) => {
+                eprintln!(
+                    "{}: face sharpened in {:.1}s (enlarged {:.1}x)",
+                    input.display(),
+                    started.elapsed().as_secs_f32(),
+                    copy.factor
+                );
+                Some(copy)
+            }
+            Ok(None) => {
+                eprintln!(
+                    "{}: the face is big enough to be sharp already, so it's left as it is",
+                    input.display()
+                );
+                None
+            }
             Err(error) => {
-                eprintln!("{}: couldn't look for a face: {error}", input.display());
-                subject
+                eprintln!("{}: couldn't sharpen the face: {error}", input.display());
+                None
             }
         }
     }
@@ -434,6 +479,27 @@ fn open_faces() -> Option<FaceDetector> {
     }
 }
 
+/// The face sharpening model if it's there, saying so if it isn't or won't load.
+fn open_sharpener() -> Option<FaceSharpener> {
+    let path = default_sharpen_model_path();
+    if !path.is_file() {
+        eprintln!(
+            "no face sharpening model at {}, so faces aren't sharpened \
+             (scripts/fetch-model.sh sharpen fetches it)",
+            path.display()
+        );
+        return None;
+    }
+    FaceSharpener::new(&path)
+        .inspect_err(|error| {
+            eprintln!(
+                "couldn't load the face sharpening model {}: {error}",
+                path.display()
+            );
+        })
+        .ok()
+}
+
 fn run_cutout(io: &InputOutput, engine: &Engine, write_mask: bool) -> Result<()> {
     let targets = targets(io, |input| format!("{}.cutout.png", stem(input)))?;
     let mut masks = Masks::new(engine);
@@ -504,13 +570,28 @@ fn run_framed(
             to_check.push(input);
             continue;
         };
-        let subject = masks.with_face(input, &photo, subject);
-        let source = Source {
-            photo: &photo,
-            mask: &mask,
-            factor: 1.0,
-            subject: &subject,
-            adjust: saved.adjust,
+        let faces = masks.faces(input, &photo);
+        let subject = subject.with_face(&faces, photo.width());
+        // Sharpened from the touched-up mask, so the touch-ups come along; the person is
+        // measured on the photo itself either way, so the framing doesn't change.
+        let sharpened = (saved.sharpen_face || engine.sharpen_face)
+            .then(|| masks.sharpened(input, (&photo, &mask), &subject, &faces))
+            .flatten();
+        let source = match &sharpened {
+            Some(copy) => Source {
+                photo: &copy.photo,
+                mask: &copy.mask,
+                factor: copy.factor,
+                subject: &subject,
+                adjust: saved.adjust,
+            },
+            None => Source {
+                photo: &photo,
+                mask: &mask,
+                factor: 1.0,
+                subject: &subject,
+                adjust: saved.adjust,
+            },
         };
         let nudge = nudge.unwrap_or(saved.nudge);
         let mut notes = Vec::new();

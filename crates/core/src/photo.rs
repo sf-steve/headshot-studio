@@ -1,4 +1,5 @@
-//! What's been set for each photo, kept between runs: its position, and its touch-ups.
+//! What's been set for each photo, kept between runs: its position, touch-ups, colour
+//! and whether its face is sharpened.
 //! One small file per photo, so the app and the CLI draw it the same way every time.
 
 use std::path::{Path, PathBuf};
@@ -16,6 +17,8 @@ pub struct PhotoSettings {
     pub nudge: Nudge,
     pub adjust: Adjust,
     pub edits: Vec<Edit>,
+    /// Sharpen the face with the face sharpening model (`FaceSharpener`).
+    pub sharpen_face: bool,
 }
 
 impl PhotoSettings {
@@ -176,6 +179,7 @@ mod tests {
                 }),
                 Edit::RemovePiece { x: 7.0, y: 8.0 },
             ],
+            sharpen_face: true,
         }
     }
 

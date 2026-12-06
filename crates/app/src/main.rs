@@ -23,7 +23,8 @@ use headshot_core::{
     Adjust, Backdrop, Background, Color, Device, ExportSettings, Format, FramingTargets, Look,
     Mask, MaskCache, NAME_PARTS, Note, Nudge, PHOTO_EXTENSIONS, PatternFit, PhotoSettings,
     PhotoStore, Placement, PngSize, Preset, PresetLibrary, Quality, Reduced, SharedPresets, Source,
-    default_model_path, is_photo, photos_in, plan_outputs, render, render_touch_up, scaled_size,
+    default_model_path, default_sharpen_model_path, is_photo, photos_in, plan_outputs, render,
+    render_touch_up, scaled_size,
 };
 use inspector::CopyChoice;
 use steps::Steps;
@@ -140,6 +141,9 @@ struct Item {
     steps: Steps,
     /// Its settings changed since they were last saved.
     unsaved: bool,
+    /// Its face is to be sharpened (what was asked; `Prepared::sharpening` says what was
+    /// done).
+    sharpen: bool,
 }
 
 impl Item {
@@ -149,6 +153,7 @@ impl Item {
             nudge: self.nudge,
             adjust: self.adjust,
             edits: self.touch_ups.edits.clone(),
+            sharpen_face: self.sharpen,
         }
     }
 
@@ -161,6 +166,7 @@ impl Item {
             (a.tighten != 0.0 || a.soften != 0.0, "edge"),
             (a.brightness != 0.0 || a.warmth != 0.0, "colour"),
             (!self.touch_ups.edits.is_empty(), "touched up"),
+            (self.sharpen, "sharpened"),
         ]
         .into_iter()
         .filter_map(|(changed, mark)| changed.then_some(mark))
@@ -310,6 +316,10 @@ struct Studio {
     copy_choice: CopyChoice,
     /// What the last copy did, shown under its button until another photo is selected.
     copy_note: Option<String>,
+    /// The face sharpening model is installed, so "Sharpen face" can be offered.
+    sharpen_model: bool,
+    /// "Hold to see before" is held: the preview shows the photo unsharpened.
+    comparing: bool,
 }
 
 impl Studio {
@@ -396,6 +406,8 @@ impl Studio {
             copy_open: false,
             copy_choice: CopyChoice::default(),
             copy_note: None,
+            sharpen_model: default_sharpen_model_path().is_file(),
+            comparing: false,
         };
         studio.reload_presets();
         studio
@@ -720,9 +732,11 @@ impl Studio {
                 .map(|store| store.get(&path))
                 .unwrap_or_default();
             // The worker only stops when the window closes, so this can't fail while we run.
-            let _ = self
-                .worker
-                .send(Request::Prepare(path.clone(), saved.edits.clone()));
+            let _ = self.worker.send(Request::Prepare(
+                path.clone(),
+                saved.edits.clone(),
+                saved.sharpen_face,
+            ));
             self.items.push(Item {
                 path,
                 state: ItemState::Waiting,
@@ -734,6 +748,7 @@ impl Studio {
                 touch_ups: TouchUps::new(saved.edits),
                 steps: Steps::default(),
                 unsaved: false,
+                sharpen: saved.sharpen_face,
             });
             self.batch_unsaved = true;
         }
@@ -906,10 +921,17 @@ impl Studio {
                         self.preview_dirty = true;
                     }
                 }
-                Reply::Detail { path, result } => {
-                    // Without it the preview carries on from the reduced copy.
-                    let selected = self.selected_item().map(|item| &item.path);
-                    if let (Ok(copy), Some(true)) = (result, selected.map(|p| *p == path)) {
+                Reply::Detail {
+                    path,
+                    sharpen,
+                    result,
+                } => {
+                    // Without it the preview carries on from the reduced copy. One asked
+                    // for before "Sharpen face" changed is for the old look.
+                    let wanted = self
+                        .selected_item()
+                        .is_some_and(|item| item.path == path && item.sharpen == sharpen);
+                    if let (Ok(copy), true) = (result, wanted) {
                         self.detail = Some((path, copy));
                         self.rebuild_detail_mask();
                         self.preview_dirty = true;
@@ -1009,9 +1031,13 @@ impl Studio {
         let drawn = self.selected_item().and_then(|item| {
             let prepared = item.prepared()?;
             // The full-size photo once it's here and the photo is still; the reduced copy
-            // while it moves, since that has to keep up with the mouse.
-            let (copy, mask) = match &self.detail {
-                Some((path, detail)) if *path == item.path && quality == Quality::Final => {
+            // while it moves, since that has to keep up with the mouse. While "Hold to see
+            // before" is held, the copy from before sharpening.
+            let before = prepared.unsharpened.as_ref().filter(|_| self.comparing);
+            let before_mask = before.map(|copy| touch_up::touched(copy, &item.touch_ups.edits));
+            let (copy, mask) = match (&self.detail, before, &before_mask) {
+                (_, Some(copy), Some(mask)) => (copy, mask),
+                (Some((path, detail)), ..) if *path == item.path && quality == Quality::Final => {
                     (&**detail, self.detail_mask.as_ref().unwrap_or(&detail.mask))
                 }
                 _ => (&prepared.preview, item.preview_mask()?),
@@ -1177,6 +1203,7 @@ impl Studio {
                 nudge: item.nudge,
                 adjust: item.adjust,
                 edits: item.touch_ups.edits.clone(),
+                sharpen: item.sharpen,
                 outputs: outputs
                     .into_iter()
                     .map(|output| ExportOutput {
@@ -1983,7 +2010,8 @@ impl Studio {
             self.detail_mask = None;
         }
         if let Some(path) = selected.filter(|path| self.detail_requested.as_ref() != Some(path)) {
-            let _ = self.worker.send(Request::Detail(path.clone()));
+            let sharpen = self.selected_item().is_some_and(|item| item.sharpen);
+            let _ = self.worker.send(Request::Detail(path.clone(), sharpen));
             self.detail_requested = Some(path);
         }
     }

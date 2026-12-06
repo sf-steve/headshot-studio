@@ -2,13 +2,15 @@ use image::imageops::{self, FilterType};
 
 use crate::{Mask, Photo, Placement};
 
-/// A smaller copy of a photo and its mask, for fast previews. Composing it with
-/// `Placement::for_reduced` gives the same picture as the full-size photo, just softer.
+/// A resized copy of a photo and its mask: smaller for fast previews, or larger when the
+/// face is sharpened (`FaceSharpener`). Composing it with `Placement::for_reduced` gives
+/// the same picture as the photo itself, just softer or sharper.
 #[derive(Clone, Debug)]
 pub struct Reduced {
     pub photo: Photo,
     pub mask: Mask,
-    /// Reduced size divided by full size (1.0 if the photo was already small enough).
+    /// The copy's size divided by the photo's (1.0 if the photo was already small enough;
+    /// above 1 for a sharpened photo).
     pub factor: f32,
 }
 
@@ -33,6 +35,18 @@ impl Reduced {
             mask: imageops::resize(mask, rw, rh, FilterType::Triangle),
             // Use the exact ratio so placements line up to the pixel.
             factor: rw as f32 / w as f32,
+        }
+    }
+}
+
+impl Reduced {
+    /// This copy shrunk so its long edge is at most `max_edge` pixels, still measured
+    /// against the photo itself.
+    pub fn shrunk(&self, max_edge: u32) -> Self {
+        let smaller = Self::new(&self.photo, &self.mask, max_edge);
+        Self {
+            factor: smaller.factor * self.factor,
+            ..smaller
         }
     }
 }
@@ -117,6 +131,69 @@ mod tests {
             .map(|(a, b)| u64::from(a.abs_diff(*b)))
             .sum();
         let mean = total as f64 / full.as_raw().len() as f64;
+        assert!(mean < 2.0, "mean difference {mean}");
+    }
+
+    /// The photo drawn straight, and drawn from `copy`, at 300 x 300 with the same framing:
+    /// the mean difference per channel.
+    fn drawn_difference(photo: &Photo, mask: &Mask, copy: &Reduced) -> f64 {
+        let subject = analyse(mask).unwrap();
+        let backdrop = Backdrop::Solid(Color([20, 40, 80]));
+        let placement = frame(
+            &subject,
+            &FramingTargets::default(),
+            300,
+            300,
+            ScaleBy::HeadHeight,
+        )
+        .placement;
+        let finish = Finish::plain(true, Quality::Final);
+        let full = compose(photo, mask, &backdrop, placement, (300, 300), finish);
+        let from_copy = compose(
+            &copy.photo,
+            &copy.mask,
+            &backdrop,
+            placement.for_reduced(copy.factor),
+            (300, 300),
+            finish,
+        );
+        let total: u64 = full
+            .as_raw()
+            .iter()
+            .zip(from_copy.as_raw())
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        total as f64 / full.as_raw().len() as f64
+    }
+
+    /// A copy twice the photo's size, as a sharpened photo is.
+    fn enlarged(photo: &Photo, mask: &Mask) -> Reduced {
+        let (w, h) = (photo.width() * 2, photo.height() * 2);
+        Reduced {
+            photo: image::imageops::resize(photo, w, h, image::imageops::Triangle),
+            mask: image::imageops::resize(mask, w, h, image::imageops::Triangle),
+            factor: 2.0,
+        }
+    }
+
+    #[test]
+    fn an_enlarged_copy_draws_like_the_photo() {
+        let (photo, mask) = person();
+        let mean = drawn_difference(&photo, &mask, &enlarged(&photo, &mask));
+        assert!(mean < 2.0, "mean difference {mean}");
+    }
+
+    #[test]
+    fn shrinking_an_enlarged_copy_still_draws_like_the_photo() {
+        let (photo, mask) = person();
+        let shrunk = enlarged(&photo, &mask).shrunk(500);
+        assert_eq!(shrunk.photo.width().max(shrunk.photo.height()), 500);
+        assert!(
+            shrunk.factor < 0.5,
+            "measured against the photo: {}",
+            shrunk.factor
+        );
+        let mean = drawn_difference(&photo, &mask, &shrunk);
         assert!(mean < 2.0, "mean difference {mean}");
     }
 

@@ -114,7 +114,7 @@ impl TouchUps {
 }
 
 /// `copy`'s mask with `edits` applied.
-fn touched(copy: &Reduced, edits: &[Edit]) -> Mask {
+pub(crate) fn touched(copy: &Reduced, edits: &[Edit]) -> Mask {
     let mut mask = copy.mask.clone();
     apply_edits(&mut mask, edits, copy.factor);
     mask
@@ -213,8 +213,13 @@ impl Studio {
         // The full-size mask takes just the new edit; without one, it's worked out below
         // once the edit is in the list.
         let had_mask = self.detail_mask.is_some();
+        // The full-size copy is larger than the photo when the face is sharpened.
+        let factor = self
+            .detail
+            .as_ref()
+            .map_or(1.0, |(_, detail)| detail.factor);
         if let Some(mask) = &mut self.detail_mask {
-            edit.apply(mask, 1.0);
+            edit.apply(mask, factor);
         }
         self.items[index].add_edit(edit);
         if !had_mask {

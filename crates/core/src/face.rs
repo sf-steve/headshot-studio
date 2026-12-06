@@ -10,7 +10,7 @@ use ndarray::{Array4, ArrayViewD};
 use ort::session::Session;
 use ort::value::TensorRef;
 
-use crate::segment::{first_existing, model_folders, open_on_cpu};
+use crate::segment::{open_on_cpu, optional_model_path};
 use crate::{Error, Photo, Result};
 
 /// YuNet's square input.
@@ -21,18 +21,7 @@ pub const FACE_MODEL_FILE: &str = "face_detection_yunet_2023mar.onnx";
 /// The face model to use: `HEADSHOT_FACE_MODEL` if set, else the first `models` folder
 /// that has it (beside the program, in a Mac app bundle, then the repository's).
 pub fn default_face_model_path() -> PathBuf {
-    let from_env = std::env::var_os("HEADSHOT_FACE_MODEL").map(PathBuf::from);
-    let folders = model_folders();
-    let fallback = folders.last().map_or_else(
-        || PathBuf::from(FACE_MODEL_FILE),
-        |dir| dir.join(FACE_MODEL_FILE),
-    );
-    first_existing(
-        from_env
-            .into_iter()
-            .chain(folders.iter().map(|dir| dir.join(FACE_MODEL_FILE))),
-        fallback,
-    )
+    optional_model_path("HEADSHOT_FACE_MODEL", FACE_MODEL_FILE)
 }
 
 /// A face found in a photo, in the photo's pixels.

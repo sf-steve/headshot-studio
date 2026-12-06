@@ -59,7 +59,7 @@ pub fn default_model_path() -> PathBuf {
 /// (a Windows build, or a copied one), the same in a Mac app bundle's `Contents/Resources`
 /// (the program is in `Contents/MacOS`), then the repository's own `models` folder, where
 /// the fetch scripts put them. The repository's is always last.
-pub(crate) fn model_folders() -> Vec<PathBuf> {
+fn model_folders() -> Vec<PathBuf> {
     let program_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.to_owned()));
@@ -76,10 +76,7 @@ const MODEL_FILES: [&str; 3] = [
     "birefnet-lite.onnx",
 ];
 
-pub(crate) fn first_existing(
-    candidates: impl IntoIterator<Item = PathBuf>,
-    fallback: PathBuf,
-) -> PathBuf {
+fn first_existing(candidates: impl IntoIterator<Item = PathBuf>, fallback: PathBuf) -> PathBuf {
     candidates
         .into_iter()
         .find(|path| path.is_file())
@@ -209,6 +206,23 @@ fn environment() -> Result<Environment> {
     let environment = ort::init().with_name("headshot-studio").build()?;
     *slot = Some(environment.clone());
     Ok(environment)
+}
+
+/// Where an optional model is: the file named by the environment variable `env` if set,
+/// else the first `models` folder that has `file` (beside the program, in a Mac app
+/// bundle, then the repository's), else where it would be in the repository's.
+pub(crate) fn optional_model_path(env: &str, file: &str) -> PathBuf {
+    let from_env = std::env::var_os(env).map(PathBuf::from);
+    let folders = model_folders();
+    let fallback = folders
+        .last()
+        .map_or_else(|| PathBuf::from(file), |dir| dir.join(file));
+    first_existing(
+        from_env
+            .into_iter()
+            .chain(folders.iter().map(|dir| dir.join(file))),
+        fallback,
+    )
 }
 
 /// Loads another model (finding faces, face restoration, upscaling) on the CPU, with the

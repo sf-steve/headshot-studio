@@ -3,13 +3,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use headshot_core::{
-    Adjust, Backdrop, Cast, Device, Edit, ExportSettings, Face, FaceDetector, Look, Mask,
-    MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter, Source, Subject, analyse,
-    apply_edits, default_face_model_path, load, measure_cast, render, save_image,
+    Adjust, Backdrop, Cast, Device, Edit, ExportSettings, Face, FaceDetector, FaceSharpener, Look,
+    Mask, MaskCache, Nudge, Photo, Preset, Quality, Reduced, Segmenter, Source, Subject, analyse,
+    apply_edits, default_face_model_path, default_sharpen_model_path, load, measure_cast, render,
+    save_image,
 };
 
 /// Long edge of the copy kept for the live preview.
@@ -20,15 +22,16 @@ const THUMB_SOURCE_EDGE: u32 = 320;
 pub enum Request {
     /// Load a photo, find the person, and make the small copies the window needs. The
     /// person is measured with the photo's touch-ups; the copies are made without them,
-    /// so the window can undo them.
-    Prepare(PathBuf, Vec<Edit>),
+    /// so the window can undo them. With `true`, the face is sharpened.
+    Prepare(PathBuf, Vec<Edit>, bool),
     /// Measure the person again after touching up, for the framing.
     Measure(PathBuf, Vec<Edit>),
     /// Render photos at full size and save them.
     Export(Box<ExportBatch>),
     /// Load the selected photo and its mask at full size, for a sharp preview. Handled
-    /// before anything else waiting, and only the latest one counts.
-    Detail(PathBuf),
+    /// before anything else waiting, and only the latest one counts. With `true`, the
+    /// sharpened copy.
+    Detail(PathBuf, bool),
 }
 
 pub struct ExportBatch {
@@ -44,6 +47,8 @@ pub struct ExportJob {
     pub nudge: Nudge,
     pub adjust: Adjust,
     pub edits: Vec<Edit>,
+    /// Draw from the photo with its face sharpened, if it can be.
+    pub sharpen: bool,
     pub outputs: Vec<ExportOutput>,
 }
 
@@ -75,6 +80,8 @@ pub enum Reply {
     },
     Detail {
         path: PathBuf,
+        /// Whether it was asked for sharpened.
+        sharpen: bool,
         result: Result<Box<Reduced>, String>,
     },
     /// The person, measured again after touching up (`None` if nothing is left).
@@ -88,13 +95,27 @@ pub enum Reply {
 /// full-size photo, and its mask comes from the cache. The copies are as the model made
 /// them, without touch-ups.
 pub struct Prepared {
+    /// From the sharpened photo when the face was sharpened.
     pub preview: Reduced,
+    /// The preview copy without sharpening, to compare with; only when sharpened.
+    pub unsharpened: Option<Reduced>,
+    pub sharpening: Sharpening,
     pub thumb: Reduced,
     /// `None` if no person was found.
     pub subject: Option<Subject>,
     /// How warm the person looks, for evening out warmth; `None` if there's nothing
     /// white or grey to tell by.
     pub cast: Option<Cast>,
+}
+
+/// Whether a photo's face was sharpened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sharpening {
+    /// Not asked for.
+    Off,
+    Done,
+    /// Asked for, but not done, and why.
+    NotDone(String),
 }
 
 /// Starts the worker. It loads the model straight away, then handles requests in order.
@@ -120,6 +141,7 @@ pub fn spawn(
             model_path,
             model: Model::Resting,
             faces: Faces::default(),
+            sharpener: Sharpener::default(),
         };
         match masks.segmenter() {
             Ok(segmenter) => send(Reply::ModelReady(segmenter.device())),
@@ -151,8 +173,8 @@ pub fn spawn(
                 continue;
             };
             match request {
-                Request::Prepare(path, edits) => {
-                    let result = prepare(&path, &edits, &mut masks).map(Box::new);
+                Request::Prepare(path, edits, sharpen) => {
+                    let result = prepare(&path, &edits, sharpen, &mut masks).map(Box::new);
                     send(Reply::Prepared { path, result });
                 }
                 Request::Measure(path, edits) => {
@@ -175,9 +197,13 @@ pub fn spawn(
                     }
                     send(Reply::ExportFinished { written, failed });
                 }
-                Request::Detail(path) => {
-                    let result = detail(&path, &mut masks).map(Box::new);
-                    send(Reply::Detail { path, result });
+                Request::Detail(path, sharpen) => {
+                    let result = detail(&path, sharpen, &mut masks).map(Box::new);
+                    send(Reply::Detail {
+                        path,
+                        sharpen,
+                        result,
+                    });
                 }
             }
             // The model may have been loaded again, or moved from the GPU to the CPU.
@@ -210,6 +236,20 @@ struct Masks {
     model_path: PathBuf,
     model: Model,
     faces: Faces,
+    sharpener: Sharpener,
+}
+
+/// How many sharpened photos are kept. Each is up to 4096 pixels on its long edge (about
+/// 66 MB with its mask), and sharpening takes a second or two.
+const SHARPENED_KEPT: usize = 2;
+
+/// The face sharpening model, loaded when it's first needed, and the latest photos it
+/// sharpened, so selecting, previewing and exporting a photo sharpen it only once.
+#[derive(Default)]
+struct Sharpener {
+    model: Option<FaceSharpener>,
+    /// Newest last, with each photo's size when it was sharpened.
+    kept: Vec<(PathBuf, (u32, u32), Arc<Reduced>)>,
 }
 
 /// The faces in each photo, found once: touch-ups change the mask, not the photo.
@@ -251,6 +291,55 @@ impl Faces {
 }
 
 impl Masks {
+    /// The photo enlarged with its face sharpened, and its mask (without touch-ups) to
+    /// match; or why it couldn't be, in words for the window.
+    fn sharpened(
+        &mut self,
+        path: &Path,
+        photo: &Photo,
+        mask: &Mask,
+    ) -> Result<Arc<Reduced>, String> {
+        let size = photo.dimensions();
+        let kept = &mut self.sharpener.kept;
+        if let Some(at) = kept.iter().position(|(p, s, _)| p == path && *s == size) {
+            let found = kept.remove(at);
+            let copy = Arc::clone(&found.2);
+            kept.push(found);
+            return Ok(copy);
+        }
+        let subject = analyse(mask).ok_or("No person was found.")?;
+        let faces = self.faces.in_photo(path, photo);
+        let face = subject
+            .pick_face(faces, photo.width())
+            .ok_or("No face was found to sharpen.")?
+            .clone();
+        if self.sharpener.model.is_none() {
+            let model_path = default_sharpen_model_path();
+            if !model_path.is_file() {
+                return Err("The face sharpening model isn't installed.".into());
+            }
+            let model = FaceSharpener::new(&model_path)
+                .map_err(|e| format!("The face sharpening model couldn't be loaded: {e}"))?;
+            self.sharpener.model = Some(model);
+        }
+        let model = self
+            .sharpener
+            .model
+            .as_mut()
+            .ok_or("The face sharpening model isn't loaded.")?;
+        let copy = model
+            .sharpen(photo, mask, &face)
+            .map_err(|e| format!("Sharpening failed: {e}"))?
+            .ok_or("The face is big enough to be sharp already.")?;
+        let copy = Arc::new(copy);
+        let kept = &mut self.sharpener.kept;
+        kept.push((path.to_owned(), size, Arc::clone(&copy)));
+        if kept.len() > SHARPENED_KEPT {
+            kept.remove(0);
+        }
+        Ok(copy)
+    }
+
     /// Measures the person in `mask`, with the face found in the photo to size the head.
     fn measure(&mut self, path: &Path, photo: &Photo, mask: &Mask) -> Option<Subject> {
         let subject = analyse(mask)?;
@@ -288,8 +377,10 @@ impl Masks {
         }
     }
 
-    /// Unloads the model to free its memory. True if it was loaded.
+    /// Unloads the models, and lets go of sharpened photos, to free their memory. True if
+    /// the cut-out model was loaded.
     fn rest(&mut self) -> bool {
+        self.sharpener = Sharpener::default();
         let loaded = matches!(self.model, Model::Loaded(_));
         if loaded {
             self.model = Model::Resting;
@@ -322,19 +413,22 @@ impl Masks {
 fn next_request(waiting: &mut VecDeque<Request>) -> Option<Request> {
     let latest = waiting
         .iter()
-        .rposition(|request| matches!(request, Request::Detail(_)));
+        .rposition(|request| matches!(request, Request::Detail(..)));
     let Some(latest) = latest else {
         return waiting.pop_front();
     };
     let request = waiting.remove(latest);
-    waiting.retain(|request| !matches!(request, Request::Detail(_)));
+    waiting.retain(|request| !matches!(request, Request::Detail(..)));
     request
 }
 
-/// The photo and its mask at full size.
-fn detail(path: &Path, masks: &mut Masks) -> Result<Reduced, String> {
+/// The photo and its mask at full size, or the sharpened copy if asked and it can be made.
+fn detail(path: &Path, sharpen: bool, masks: &mut Masks) -> Result<Reduced, String> {
     let photo = load(path).map_err(|e| e.to_string())?;
     let mask = masks.get(path, &photo)?;
+    if sharpen && let Ok(copy) = masks.sharpened(path, &photo, &mask) {
+        return Ok((*copy).clone());
+    }
     Ok(Reduced {
         photo,
         mask,
@@ -342,7 +436,12 @@ fn detail(path: &Path, masks: &mut Masks) -> Result<Reduced, String> {
     })
 }
 
-fn prepare(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<Prepared, String> {
+fn prepare(
+    path: &Path,
+    edits: &[Edit],
+    sharpen: bool,
+    masks: &mut Masks,
+) -> Result<Prepared, String> {
     let photo = load(path).map_err(|e| e.to_string())?;
     let mask = masks.get(path, &photo)?;
     let subject = if edits.is_empty() {
@@ -352,11 +451,25 @@ fn prepare(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<Prepared, S
         apply_edits(&mut touched, edits, 1.0);
         masks.measure(path, &photo, &touched)
     };
-    let preview = Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE);
+    let plain = Reduced::new(&photo, &mask, PREVIEW_SOURCE_EDGE);
     // The preview copy has plenty of pixels to measure on, and is quicker.
-    let cast = measure_cast(&preview.photo, &preview.mask);
+    let cast = measure_cast(&plain.photo, &plain.mask);
+    let (preview, unsharpened, sharpening) = if sharpen {
+        match masks.sharpened(path, &photo, &mask) {
+            Ok(copy) => (
+                copy.shrunk(PREVIEW_SOURCE_EDGE),
+                Some(plain),
+                Sharpening::Done,
+            ),
+            Err(reason) => (plain, None, Sharpening::NotDone(reason)),
+        }
+    } else {
+        (plain, None, Sharpening::Off)
+    };
     Ok(Prepared {
         preview,
+        unsharpened,
+        sharpening,
         thumb: Reduced::new(&photo, &mask, THUMB_SOURCE_EDGE),
         subject,
         cast,
@@ -374,16 +487,39 @@ fn touched_up(path: &Path, edits: &[Edit], masks: &mut Masks) -> Result<(Photo, 
 /// Draws every file for one photo, loading the photo and its mask only once. Stops at
 /// the first file that can't be written.
 fn export(job: &ExportJob, batch: &ExportBatch, masks: &mut Masks) -> Result<Vec<PathBuf>, String> {
-    let (photo, mask) = touched_up(&job.photo, &job.edits, masks)?;
+    let photo = load(&job.photo).map_err(|e| e.to_string())?;
+    let untouched = masks.get(&job.photo, &photo)?;
+    let mut mask = untouched.clone();
+    apply_edits(&mut mask, &job.edits, 1.0);
     let subject = masks
         .measure(&job.photo, &photo, &mask)
         .ok_or("no person found")?;
-    let source = Source {
-        photo: &photo,
-        mask: &mask,
-        factor: 1.0,
-        subject: &subject,
-        adjust: job.adjust,
+    // The person is measured on the photo itself either way, so sharpening doesn't move
+    // them. If it can't be done, the window has already said why; draw it unsharpened.
+    let sharpened = job
+        .sharpen
+        .then(|| masks.sharpened(&job.photo, &photo, &untouched).ok())
+        .flatten();
+    let sharpened_mask = sharpened.as_ref().map(|copy| {
+        let mut mask = copy.mask.clone();
+        apply_edits(&mut mask, &job.edits, copy.factor);
+        mask
+    });
+    let source = match (&sharpened, &sharpened_mask) {
+        (Some(copy), Some(mask)) => Source {
+            photo: &copy.photo,
+            mask,
+            factor: copy.factor,
+            subject: &subject,
+            adjust: job.adjust,
+        },
+        _ => Source {
+            photo: &photo,
+            mask: &mask,
+            factor: 1.0,
+            subject: &subject,
+            adjust: job.adjust,
+        },
     };
     let mut written = Vec::new();
     for output in &job.outputs {
@@ -410,7 +546,9 @@ mod tests {
 
     fn path_of(request: &Request) -> &Path {
         match request {
-            Request::Prepare(path, _) | Request::Measure(path, _) | Request::Detail(path) => path,
+            Request::Prepare(path, ..) | Request::Measure(path, _) | Request::Detail(path, _) => {
+                path
+            }
             Request::Export(_) => Path::new("export"),
         }
     }
@@ -418,10 +556,10 @@ mod tests {
     #[test]
     fn the_latest_detail_goes_first_and_older_ones_are_dropped() {
         let mut waiting = VecDeque::from([
-            Request::Prepare("a".into(), Vec::new()),
-            Request::Detail("old".into()),
-            Request::Prepare("b".into(), Vec::new()),
-            Request::Detail("new".into()),
+            Request::Prepare("a".into(), Vec::new(), false),
+            Request::Detail("old".into(), false),
+            Request::Prepare("b".into(), Vec::new(), true),
+            Request::Detail("new".into(), true),
         ]);
         let order: Vec<PathBuf> = std::iter::from_fn(|| next_request(&mut waiting))
             .map(|request| path_of(&request).to_owned())

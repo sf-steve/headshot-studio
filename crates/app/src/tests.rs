@@ -159,6 +159,8 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
     });
     let prepared = Prepared {
         preview: Reduced::new(&photo, &mask, 1280),
+        unsharpened: None,
+        sharpening: worker::Sharpening::Off,
         thumb: Reduced::new(&photo, &mask, 320),
         subject: headshot_core::analyse(&mask),
         cast: None,
@@ -175,6 +177,7 @@ fn add_person_at(harness: &mut Harness<'_, Studio>, path: PathBuf, blob: bool) {
         touch_ups: touch_up::TouchUps::default(),
         steps: Default::default(),
         unsaved: false,
+        sharpen: false,
     });
     let last = studio.items.len() - 1;
     studio.select(last);
@@ -753,6 +756,89 @@ fn the_list_says_which_photos_are_adjusted_and_touched_up() {
     }
     drop(harness);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sharpen_face_is_offered_only_with_its_model_and_is_kept_with_the_photo() {
+    let dir = temp_dir("sharpen");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+
+    harness.state_mut().sharpen_model = false;
+    harness.run_steps(2);
+    harness.get_by_label("Needs the face sharpening model, which isn't installed.");
+    harness.get_by_label("Sharpen face").click();
+    harness.run_steps(2);
+    assert!(
+        !harness.state().items[0].sharpen,
+        "greyed out without the model"
+    );
+
+    harness.state_mut().sharpen_model = true;
+    harness.run_steps(2);
+    harness.get_by_label("Sharpen face").click();
+    harness.run_steps(1);
+    let item = &harness.state().items[0];
+    assert!(item.sharpen);
+    assert!(
+        item.settings().sharpen_face,
+        "saved with the photo's settings"
+    );
+    assert!(
+        item.ready_status().contains("harpened"),
+        "{}",
+        item.ready_status()
+    );
+}
+
+#[test]
+fn hold_to_see_before_shows_the_photo_unsharpened_only_while_held() {
+    let dir = temp_dir("compare");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    {
+        let studio = harness.state_mut();
+        studio.sharpen_model = true;
+        let item = &mut studio.items[0];
+        item.sharpen = true;
+        let ItemState::Ready(prepared) = &mut item.state else {
+            panic!("the made-up person is ready");
+        };
+        prepared.unsharpened = Some(prepared.preview.clone());
+        prepared.sharpening = worker::Sharpening::Done;
+    }
+    harness.run_steps(2);
+    assert!(!harness.state().comparing);
+
+    let button = harness.get_by_label("Hold to see before").rect().center();
+    harness.hover_at(button);
+    harness.drag_at(button);
+    harness.run_steps(2);
+    assert!(harness.state().comparing, "held");
+    harness.drop_at(button);
+    harness.run_steps(2);
+    assert!(!harness.state().comparing, "let go");
+}
+
+#[test]
+fn a_photo_that_cant_be_sharpened_says_why() {
+    let dir = temp_dir("not-sharpened");
+    let mut harness = studio_without_model(&dir);
+    add_person(&mut harness);
+    {
+        let studio = harness.state_mut();
+        studio.sharpen_model = true;
+        let item = &mut studio.items[0];
+        item.sharpen = true;
+        let ItemState::Ready(prepared) = &mut item.state else {
+            panic!("the made-up person is ready");
+        };
+        prepared.sharpening =
+            worker::Sharpening::NotDone("The face is big enough to be sharp already.".into());
+    }
+    harness.run_steps(2);
+    harness.get_by_label("The face is big enough to be sharp already.");
+    assert!(harness.query_by_label("Hold to see before").is_none());
 }
 
 #[test]
@@ -1531,6 +1617,82 @@ fn drive_a_batch_session_end_to_end() {
     }
     assert_eq!(changed.len(), 1, "{changed:?}");
     assert!(changed[0].starts_with(&stem), "{changed:?} for {stem}");
+
+    // Sharpen the smallest face, if the sharpening model is installed: the preview and its
+    // full-size copy come from the sharpened photo, "Hold to see before" shows it as it
+    // was, and export changes only that photo's file.
+    if harness.state().sharpen_model {
+        let smallest = harness
+            .state()
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| Some((i, item.prepared()?.subject.as_ref()?.face?)))
+            .min_by(|(_, a), (_, b)| a.eye_to_mouth.total_cmp(&b.eye_to_mouth))
+            .map(|(i, _)| i)
+            .expect("a face in one of the photos");
+        harness.state_mut().select(smallest);
+        harness.run_steps(3);
+        click(&mut harness, "Sharpen face");
+        let sharpening = |s: &Studio| s.items[smallest].prepared().map(|p| p.sharpening.clone());
+        wait_until(&mut harness, "sharpening", Duration::from_secs(60), |s| {
+            sharpening(s).is_some_and(|done| done != worker::Sharpening::Off)
+        });
+        let done = sharpening(harness.state());
+        if done == Some(worker::Sharpening::Done) {
+            wait_until(
+                &mut harness,
+                "the sharpened full-size copy",
+                Duration::from_secs(60),
+                |s| s.detail.as_ref().is_some_and(|(_, copy)| copy.factor > 1.0),
+            );
+            shot(&mut harness, "3a3-sharpened");
+            harness.get_by_label("Hold to see before").scroll_to_me();
+            harness.run_steps(10);
+            let button = harness.get_by_label("Hold to see before").rect().center();
+            harness.hover_at(button);
+            harness.drag_at(button);
+            harness.run_steps(3);
+            assert!(harness.state().comparing);
+            shot(&mut harness, "3a4-before-sharpening");
+            harness.drop_at(button);
+            harness.run_steps(3);
+
+            let sharpened = out.join("exported-sharpened");
+            let _ = std::fs::remove_dir_all(&sharpened);
+            std::fs::create_dir_all(&sharpened).unwrap();
+            harness.state_mut().export_all_to(&sharpened);
+            wait_until(
+                &mut harness,
+                "the export with a sharpened face",
+                Duration::from_secs(10 * count as u64),
+                |s| matches!(s.export, ExportState::Finished { .. }),
+            );
+            let stem = harness.state().items[smallest]
+                .path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut changed = Vec::new();
+            for entry in std::fs::read_dir(&again).unwrap() {
+                let before = entry.unwrap().path();
+                let after = sharpened.join(before.file_name().unwrap());
+                if std::fs::read(&before).unwrap() != std::fs::read(&after).unwrap() {
+                    changed.push(file_name(&before));
+                }
+            }
+            assert_eq!(changed.len(), 1, "{changed:?}");
+            assert!(changed[0].starts_with(&stem), "{changed:?} for {stem}");
+        } else {
+            println!("the smallest face wasn't sharpened: {done:?}");
+        }
+        // Back as it was, for the rest of the session.
+        click(&mut harness, "Sharpen face");
+        wait_until(&mut harness, "unsharpening", Duration::from_secs(60), |s| {
+            sharpening(s) == Some(worker::Sharpening::Off)
+        });
+    }
 
     // Again as JPEG, with a second preset and an extra size, a folder per preset.
     click(&mut harness, "Export options…");

@@ -1,21 +1,39 @@
-//! Face restoration (spike): find the face, line it up with the template the restoration
-//! models were trained on, restore it at 512 x 512, and paste it back into an enlarged
-//! copy of the photo. Exploratory: see PLAN.md, milestone 19.
+//! Face restoration: find the face, line it up with the template the restoration models
+//! were trained on, restore it at 512 x 512, and paste it back into an enlarged copy of
+//! the photo. `FaceSharpener` is what the app's "Sharpen face" uses: GFPGAN, toned down by
+//! `keep_shape`. The other models were compared in milestone 19's spike (PLAN.md).
 //!
 //! - Finding faces: `FaceDetector` (face.rs), which gives five points for each face.
 //! - Restoring: GFPGAN, CodeFormer, GPEN or RestoreFormer++, all with the same input: a
 //!   512 x 512 face lined up with the FFHQ template, RGB scaled to -1..1.
 //! - Enlarging the rest of the photo: plain resampling, or Real-ESRGAN (BSD).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use image::imageops;
+use image::imageops::{self, FilterType};
 use ndarray::{Array4, arr0};
 use ort::session::Session;
 use ort::value::TensorRef;
 
-use crate::segment::open_on_cpu;
-use crate::{Error, Face, Photo, Result};
+use crate::segment::{open_on_cpu, optional_model_path};
+use crate::{Error, Face, Mask, Photo, Reduced, Result};
+
+/// The face sharpening model's file name (GFPGAN 1.4, as ONNX), looked for in the same
+/// folders as the cut-out model.
+pub const SHARPEN_MODEL_FILE: &str = "gfpgan_1.4.onnx";
+/// How much of the face is left to GFPGAN: `keep_shape`'s radius. Milestone 19 found 2
+/// keeps the person's own face (freckles' shading, make-up, eye colour) and still sharpens.
+const KEEP_RADIUS: f32 = 2.0;
+/// A sharpened photo is enlarged to at most this long edge, to bound its memory.
+const MAX_SHARPENED_EDGE: u32 = 4096;
+/// Faces enlarged less than this aren't worth sharpening: the photo already has the detail.
+const MIN_SHARPEN_SCALE: f32 = 1.15;
+
+/// The face sharpening model: `HEADSHOT_SHARPEN_MODEL` if set, else the first `models`
+/// folder that has it.
+pub fn default_sharpen_model_path() -> PathBuf {
+    optional_model_path("HEADSHOT_SHARPEN_MODEL", SHARPEN_MODEL_FILE)
+}
 
 /// Where the five points sit on a lined-up 512 x 512 face (the FFHQ template): the eye on
 /// the left of the picture, the other eye, the nose tip, then the mouth corners, left of
@@ -334,6 +352,53 @@ pub fn scale_for(face: &Face) -> f32 {
     (template_eyes / face.eye_distance().max(1.0)).clamp(1.0, 4.0)
 }
 
+/// How much `FaceSharpener` enlarges a photo of `width` x `height` for `face`, or `None`
+/// if the face is already about the model's size or bigger, so there's nothing to gain.
+pub fn sharpen_scale(width: u32, height: u32, face: &Face) -> Option<f32> {
+    let longest = width.max(height).max(1) as f32;
+    let scale = scale_for(face).min(MAX_SHARPENED_EDGE as f32 / longest);
+    (scale >= MIN_SHARPEN_SCALE).then_some(scale)
+}
+
+/// Sharpens the face in small or soft photos, with GFPGAN toned down by `keep_shape`.
+pub struct FaceSharpener {
+    restorer: FaceRestorer,
+}
+
+impl FaceSharpener {
+    pub fn new(model_path: &Path) -> Result<Self> {
+        Ok(Self {
+            restorer: FaceRestorer::new(model_path)?,
+        })
+    }
+
+    /// The photo enlarged so `face` reaches the model's size (see `sharpen_scale`), with
+    /// the face sharpened, and the mask enlarged to match. Its `factor` is the
+    /// enlargement, so it draws like any other copy of the photo. `None` if the face is
+    /// already big enough.
+    pub fn sharpen(&mut self, photo: &Photo, mask: &Mask, face: &Face) -> Result<Option<Reduced>> {
+        let (w, h) = photo.dimensions();
+        let Some(scale) = sharpen_scale(w, h, face) else {
+            return Ok(None);
+        };
+        let (sw, sh) = (
+            ((w as f32 * scale).round() as u32).max(1),
+            ((h as f32 * scale).round() as u32).max(1),
+        );
+        let (lined_up, to_face) = align(photo, face);
+        let restored = self.restorer.restore(&lined_up, 0.0)?;
+        let kept = keep_shape(&lined_up, &restored, KEEP_RADIUS);
+        let mut enlarged = imageops::resize(photo, sw, sh, FilterType::CatmullRom);
+        paste_back(&mut enlarged, scale, &kept, to_face);
+        Ok(Some(Reduced {
+            photo: enlarged,
+            mask: imageops::resize(mask, sw, sh, FilterType::Triangle),
+            // The exact ratio, so placements line up to the pixel.
+            factor: sw as f32 / w as f32,
+        }))
+    }
+}
+
 /// Tones a restored face down: the broad shapes and shading (the face's outline, the
 /// nose, shadows under the eyes, smile lines) come from `original`, and only the fine
 /// detail (lashes, brows, iris edges, teeth) from `restored`. `radius` is the blur, in
@@ -478,5 +543,36 @@ mod tests {
             step > 30.0,
             "the checker is lost: neighbours differ by {step}"
         );
+    }
+
+    #[test]
+    fn only_small_faces_are_sharpened_and_the_photo_stays_within_its_limit() {
+        let face = |gap: f32| Face {
+            score: 0.9,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            points: [
+                [100.0, 100.0],
+                [100.0 + gap, 100.0],
+                [0.0; 2],
+                [0.0; 2],
+                [0.0; 2],
+            ],
+        };
+        // Eyes 25 pixels apart in a small photo: enlarged the most, 4x.
+        assert_eq!(sharpen_scale(400, 400, &face(25.0)), Some(4.0));
+        // 63 apart: enlarged so they're as far apart as on the model's template.
+        let scale = sharpen_scale(400, 400, &face(63.0)).unwrap();
+        assert!(
+            (63.0 * scale - (TEMPLATE[1][0] - TEMPLATE[0][0])).abs() < 0.5,
+            "{scale}"
+        );
+        // Already near the model's size: nothing to gain.
+        assert_eq!(sharpen_scale(1000, 1000, &face(120.0)), None);
+        assert_eq!(sharpen_scale(1000, 1000, &face(300.0)), None);
+        // A big photo with a small face: no larger than the limit allows.
+        let scale = sharpen_scale(3000, 2000, &face(40.0)).unwrap();
+        assert!(3000.0 * scale <= MAX_SHARPENED_EDGE as f32 + 0.5, "{scale}");
+        // So big that even a little enlarging is too much: left alone.
+        assert_eq!(sharpen_scale(4000, 3000, &face(40.0)), None);
     }
 }

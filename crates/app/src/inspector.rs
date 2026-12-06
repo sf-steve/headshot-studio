@@ -6,6 +6,7 @@
 use eframe::egui;
 use headshot_core::{Adjust, Nudge};
 
+use crate::worker::{Request, Sharpening};
 use crate::{Item, ItemState, Studio, Zoom, file_name};
 
 /// What "Copy to other photos" copies. Remembered while the app is open.
@@ -141,13 +142,85 @@ impl Studio {
         }
 
         if touching_up {
+            self.comparing = false;
             self.touch_up_section(ui);
             return;
         }
         self.position_section(ui);
         self.edge_section(ui);
         self.touch_up_section(ui);
+        self.face_section(ui);
         self.colour_section(ui);
+    }
+
+    /// "Sharpen face", what came of it, and "Hold to see before".
+    fn face_section(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.selected_item() else {
+            return;
+        };
+        let mut sharpen = item.sharpen;
+        let done = item.prepared().map(|p| p.sharpening.clone());
+        ui.add_space(10.0);
+        ui.strong("Face");
+        ui.small(
+            "Sharpening redraws fine detail (eyes, lashes, teeth) with a face model, for \
+             small or soft photos. Check it still looks like them.",
+        );
+        let toggled = ui
+            .add_enabled(
+                self.sharpen_model,
+                egui::Checkbox::new(&mut sharpen, "Sharpen face"),
+            )
+            .on_disabled_hover_text("Run scripts/fetch-model.sh sharpen to install it.")
+            .changed();
+        let mut held = false;
+        if !self.sharpen_model {
+            ui.small("Needs the face sharpening model, which isn't installed.");
+        } else {
+            match (sharpen, done) {
+                (true, Some(Sharpening::Done)) => {
+                    held = ui
+                        .button("Hold to see before")
+                        .on_hover_text("Shows the photo without sharpening while held.")
+                        .is_pointer_button_down_on();
+                }
+                (true, Some(Sharpening::NotDone(reason))) => {
+                    ui.small(reason);
+                }
+                (true, Some(Sharpening::Off)) => {
+                    ui.small("Sharpening…");
+                }
+                (false, Some(Sharpening::Done | Sharpening::NotDone(_))) => {
+                    ui.small("Going back to the photo as it was…");
+                }
+                _ => {}
+            }
+        }
+        if held != self.comparing {
+            self.comparing = held;
+            self.preview_dirty = true;
+        }
+        if toggled {
+            self.set_sharpen(sharpen);
+        }
+    }
+
+    /// Turns sharpening on or off for the selected photo: the worker prepares it again,
+    /// and the full-size copy is fetched again to match.
+    fn set_sharpen(&mut self, sharpen: bool) {
+        let Some(item) = self.selected.and_then(|index| self.items.get_mut(index)) else {
+            return;
+        };
+        item.sharpen = sharpen;
+        item.unsaved = true;
+        item.thumb_dirty = true;
+        let request = Request::Prepare(item.path.clone(), item.touch_ups.edits.clone(), sharpen);
+        let _ = self.worker.send(request);
+        self.detail = None;
+        self.detail_mask = None;
+        self.detail_requested = None;
+        self.comparing = false;
+        self.preview_dirty = true;
     }
 
     /// Pinned at the foot of the panel: what reaches beyond the photo's own settings.

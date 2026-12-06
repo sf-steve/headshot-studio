@@ -90,35 +90,36 @@ impl Subject {
     /// person, a picture on the wall) or cut off by the photo's edge is ignored.
     pub fn with_face(mut self, faces: &[Face], photo_width: u32) -> Self {
         let to_mask = self.width / photo_width.max(1) as f32;
+        self.face = self.pick_face(faces, photo_width).map(|face| FaceSize {
+            eye_to_mouth: face.eye_to_mouth() * to_mask,
+            centre_y: face.centre()[1] * to_mask,
+        });
+        self
+    }
+
+    /// The best of `faces` (found in a photo `photo_width` wide, best first) that is
+    /// believable and in this subject's head: all five points inside the photo, a
+    /// face's proportions, and its middle within the head.
+    pub fn pick_face<'a>(&self, faces: &'a [Face], photo_width: u32) -> Option<&'a Face> {
+        let to_mask = self.width / photo_width.max(1) as f32;
         let (photo_w, photo_h) = (self.width / to_mask, self.height / to_mask);
         // Without a neck the head's extent is a guess, so allow the upper part of the person.
         let head_bottom = self
             .neck
             .unwrap_or(self.top + 0.6 * (self.bottom - self.top));
         let half_width = self.head_width / 2.0;
-        self.face = faces
-            .iter()
-            .filter(|face| {
-                let all_inside = face
-                    .points
-                    .iter()
-                    .all(|&[x, y]| (0.0..photo_w).contains(&x) && (0.0..photo_h).contains(&y));
-                let shape = face.eye_to_mouth() / face.eye_distance().max(f32::EPSILON);
-                all_inside && FACE_SHAPE.contains(&shape)
-            })
-            .map(|face| {
-                let [x, y] = face.centre();
-                (x * to_mask, y * to_mask, face.eye_to_mouth() * to_mask)
-            })
-            .find(|&(x, y, _)| {
-                (x - self.head_centre_x).abs() <= half_width
-                    && (self.top..=head_bottom).contains(&y)
-            })
-            .map(|(_, centre_y, eye_to_mouth)| FaceSize {
-                eye_to_mouth,
-                centre_y,
-            });
-        self
+        faces.iter().find(|face| {
+            let all_inside = face
+                .points
+                .iter()
+                .all(|&[x, y]| (0.0..photo_w).contains(&x) && (0.0..photo_h).contains(&y));
+            let shape = face.eye_to_mouth() / face.eye_distance().max(f32::EPSILON);
+            let [x, y] = face.centre().map(|v| v * to_mask);
+            all_inside
+                && FACE_SHAPE.contains(&shape)
+                && (x - self.head_centre_x).abs() <= half_width
+                && (self.top..=head_bottom).contains(&y)
+        })
     }
 }
 
